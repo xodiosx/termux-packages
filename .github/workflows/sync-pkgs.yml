@@ -1079,7 +1079,11 @@ jobs:
 
           def check(path):
             url = f"https://huggingface.co/datasets/{repo}/resolve/main/{path}?t={int(time.time())}"
-            cmd = ["curl", "-sL", "-r", "0-0", "-o", "/dev/null", "-w", "%{http_code}"]
+            cmd = [
+              "curl", "-sL", "-r", "0-0",
+              "--connect-timeout", "20", "--max-time", "60",
+              "-o", "/dev/null", "-w", "%{http_code}"
+            ]
             if token:
               cmd += ["-H", f"Authorization: Bearer {token}"]
             cmd.append(url)
@@ -1095,12 +1099,13 @@ jobs:
               paths += [f"{target}/dists/{dist}/Release", f"{target}/dists/{dist}/InRelease"]
               for c in [x for x in comps.split(",") if x]:
                 paths.append(f"{target}/dists/{dist}/{c}/binary-aarch64/Packages.gz")
+
           if os.path.exists(work + "/verify_debs.tsv"):
             for line in open(work + "/verify_debs.tsv"):
               if not line.strip():
                 continue
               _, full = line.rstrip("\n").split("\t")
-                paths.append(full)
+              paths.append(full)
 
           if not paths:
             print(">>> nothing to verify")
@@ -1117,7 +1122,7 @@ jobs:
               p = futs[fut]
               code = fut.result()
               done += 1
-              if code != "200":
+              if code not in ("200", "206"):
                 fail += 1
                 failures.append((p, code))
               if done % 100 == 0 or done == len(paths):

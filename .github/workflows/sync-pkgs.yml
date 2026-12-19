@@ -1,0 +1,953 @@
+name: Sync Updates to Hugging Face (Safe Incremental)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: "Repos to update (comma-separated: main,x11,root,glibc,tur,tur-on-device,tur-continuous)"
+        required: true
+        default: "main,x11,root,glibc,tur,tur-on-device,tur-continuous"
+      dry_run:
+        description: "Report only — no downloads, no HF writes"
+        type: boolean
+        default: true
+      wipe_before_upload:
+        description: "Wipe selected target subtree(s) on HF BEFORE upload (only after local validation succeeds)"
+        type: boolean
+        default: false
+      clean_hf:
+        description: "DANGER: wipe ENTIRE HF repo before upload (use only on test repo or with all repos selected)"
+        type: boolean
+        default: false
+      prune_removed:
+        description: "Remove packages from HF that no longer exist upstream"
+        type: boolean
+        default: false
+      patch_prefix:
+        description: "Patch com.termux -> app.xodos2 (ASCII + UTF-16LE/BE)"
+        type: boolean
+        default: true
+      max_packages:
+        description: "Safety cap for packages to download/patch per run (0 = no limit)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-updates
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    env:
+      HF_REPO: ${{ vars.HF_REPO_ID2 }}
+      HF_TOKEN: ${{ secrets.HF_TOKENXODI }}
+      REPOS_IN: ${{ inputs.repos }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      FORCE_PUSH: ${{ inputs.wipe_before_upload }}
+      CLEAN_HF: ${{ inputs.clean_hf }}
+      PRUNE: ${{ inputs.prune_removed }}
+      PATCH_PREFIX: ${{ inputs.patch_prefix }}
+      MAX_PACKAGES: ${{ inputs.max_packages }}
+      WORK: ${{ github.workspace }}/work
+      HF_HUB_DISABLE_TELEMETRY: "1"
+
+    steps:
+      - name: Check inputs
+        run: |
+          set -euo pipefail
+          echo "HF_REPO=$HF_REPO"
+          echo "REPOS_IN=$REPOS_IN"
+          echo "DRY_RUN=$DRY_RUN"
+          echo "WIPE_BEFORE_UPLOAD=$FORCE_PUSH"
+          echo "CLEAN_HF=$CLEAN_HF"
+          echo "PRUNE=$PRUNE"
+          echo "PATCH_PREFIX=$PATCH_PREFIX"
+          echo "MAX_PACKAGES=$MAX_PACKAGES"
+          [ -n "${HF_REPO:-}" ] || { echo "::error::HF_REPO_ID2 variable is empty"; exit 1; }
+          [ -n "${HF_TOKEN:-}" ] || { echo "::error::HF_TOKENXODI secret is empty"; exit 1; }
+          mkdir -p "$WORK"
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils xz-utils zstd dpkg-dev apt-utils gzip jq curl python3-pip
+          pip install -q --upgrade "huggingface_hub>=0.30.0"
+
+      - name: Plan updates (diff official vs HF)
+        run: |
+          set -euo pipefail
+          cat > /tmp/plan.py << 'PYEOF'
+          import os, sys, gzip, subprocess, urllib.request, urllib.error, urllib.parse
+          from collections import Counter, defaultdict
+
+          work = os.environ["WORK"]
+          repo = os.environ["HF_REPO"]
+          token = os.environ.get("HF_TOKEN", "")
+          dry = os.environ.get("DRY_RUN", "true").lower() == "true"
+          force = os.environ.get("FORCE_PUSH", "false").lower() == "true"
+          prune = os.environ.get("PRUNE", "false").lower() == "true"
+          max_pkgs = int(os.environ.get("MAX_PACKAGES", "0") or "0")
+          repos_in = os.environ.get("REPOS_IN", "")
+
+          MAP = {
+            "main": ("xodos-main","stable","main","https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages","https://packages-cf.termux.dev/apt/termux-main"),
+            "x11": ("xodos-x11","x11","main","https://packages-cf.termux.dev/apt/termux-x11/dists/x11/main/binary-aarch64/Packages","https://packages-cf.termux.dev/apt/termux-x11"),
+            "root": ("xodos-root","root","stable","https://packages-cf.termux.dev/apt/termux-root/dists/root/stable/binary-aarch64/Packages","https://packages-cf.termux.dev/apt/termux-root"),
+            "glibc": ("xodos-glibc","glibc","main","https://packages-cf.termux.dev/apt/termux-glibc/dists/glibc/stable/binary-aarch64/Packages","https://packages-cf.termux.dev/apt/termux-glibc"),
+            "tur": ("xodos-tur","tur-packages","tur","https://tur.kcubeterm.com/dists/tur-packages/tur/binary-aarch64/Packages","https://tur.kcubeterm.com"),
+            "tur-on-device": ("xodos-tur","tur-packages","tur-on-device","https://tur.kcubeterm.com/dists/tur-packages/tur-on-device/binary-aarch64/Packages","https://tur.kcubeterm.com"),
+            "tur-continuous": ("xodos-tur","tur-packages","tur-continuous","https://tur.kcubeterm.com/dists/tur-packages/tur-continuous/binary-aarch64/Packages","https://tur.kcubeterm.com"),
+          }
+
+          selected = [x.strip() for x in repos_in.split(",") if x.strip()]
+          if force and any(x in ("tur","tur-on-device","tur-continuous") for x in selected):
+            for x in ("tur","tur-on-device","tur-continuous"):
+              if x not in selected:
+                selected.append(x)
+
+          seen_sel = set()
+          selected = [x for x in selected if not (x in seen_sel or seen_sel.add(x))]
+          bad = [x for x in selected if x not in MAP]
+          if bad:
+            print(f"::error::Unknown repos: {bad}", file=sys.stderr)
+            sys.exit(1)
+
+          def fetch(url, auth=False):
+            headers = {"User-Agent": "xodos-sync/1.0"}
+            if auth and token:
+              headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as r:
+              return r.read()
+
+          def parse_packages(text):
+            stanzas = {}
+            buf = []
+            def flush():
+              nonlocal buf
+              if buf:
+                d = {}
+                for l in buf:
+                  l = l.rstrip("\r")
+                  if ": " in l:
+                    k, v = l.split(": ", 1)
+                    d[k.strip()] = v.strip()
+                if "Package" in d:
+                  stanzas[d["Package"]] = d
+                buf = []
+            for line in text.splitlines():
+              if line.strip() == "":
+                flush()
+              else:
+                buf.append(line)
+            flush()
+            return stanzas
+
+          def resolve(base, fn):
+            if fn.startswith("http://") or fn.startswith("https://"):
+              return fn
+            if fn.startswith("/"):
+              return base.rstrip("/") + fn
+            return base.rstrip("/") + "/" + fn
+
+          def decode_basename(url):
+            p = urllib.parse.urlparse(url).path
+            return urllib.parse.unquote(os.path.basename(p))
+
+          def gt(v1, v2):
+            return subprocess.call(
+              ["dpkg", "--compare-versions", v1, "gt", v2],
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            ) == 0
+
+          rows = []
+          for key in selected:
+            target, dist, comp, purl, base = MAP[key]
+            print(f">>> planning {key} -> {target}/{dist}/{comp}")
+            official_text = fetch(purl).decode("utf-8", errors="replace")
+            official = parse_packages(official_text)
+            hf_path = f"{target}/dists/{dist}/{comp}/binary-aarch64/Packages.gz"
+            hf_url = f"https://huggingface.co/datasets/{repo}/resolve/main/{hf_path}"
+            try:
+              gz = fetch(hf_url, auth=True)
+              current = parse_packages(gzip.decompress(gz).decode("utf-8", errors="replace"))
+            except Exception as e:
+              print(f"    WARN: cannot fetch HF Packages.gz ({e}); treating current as empty")
+              current = {}
+
+            if force:
+              for pkg, d in official.items():
+                fn_url = resolve(base, d.get("Filename", ""))
+                fn = decode_basename(fn_url)
+                if not fn:
+                  continue
+                old = current.get(pkg)
+                old_rel = old.get("Filename", "") if old else ""
+                hf_rel = f"pool/{comp}/{pkg[0].lower()}/{pkg}/{fn}"
+                rows.append(["FULL", target, dist, comp, pkg, d.get("Version",""), old.get("Version","") if old else "", fn_url, fn, hf_rel, old_rel, key, purl, base])
+              if not prune:
+                for pkg, old in current.items():
+                  if pkg in official:
+                    continue
+                  old_rel = old.get("Filename", "")
+                  if not old_rel:
+                    continue
+                  fn_dec = urllib.parse.unquote(os.path.basename(old_rel))
+                  hf_file_url = f"https://huggingface.co/datasets/{repo}/resolve/main/{target}/{old_rel}"
+                  rows.append(["KEEP_HF", target, dist, comp, pkg, old.get("Version",""), old.get("Version",""), hf_file_url, fn_dec, old_rel, old_rel, key, purl, base])
+            else:
+              for pkg, d in official.items():
+                new_ver = d.get("Version", "")
+                if not new_ver:
+                  continue
+                fn_url = resolve(base, d.get("Filename", ""))
+                fn = decode_basename(fn_url)
+                if not fn:
+                  continue
+                old = current.get(pkg)
+                if old is None:
+                  action = "ADD"
+                  old_ver = ""
+                  old_rel = ""
+                else:
+                  old_ver = old.get("Version", "")
+                  if gt(new_ver, old_ver):
+                    action = "UPDATE"
+                    old_rel = old.get("Filename", "")
+                  else:
+                    continue
+                hf_rel = f"pool/{comp}/{pkg[0].lower()}/{pkg}/{fn}"
+                rows.append([action, target, dist, comp, pkg, new_ver, old_ver, fn_url, fn, hf_rel, old_rel, key, purl, base])
+              if prune:
+                for pkg, old in current.items():
+                  if pkg in official:
+                    continue
+                  old_rel = old.get("Filename", "")
+                  rows.append(["REMOVE", target, dist, comp, pkg, "", old.get("Version",""), "", "", "", old_rel, key, purl, base])
+
+          # dedupe by action+target+dist+comp+pkg
+          seen = set()
+          uniq = []
+          for r in rows:
+            k = (r[0], r[1], r[2], r[3], r[4])
+            if k in seen:
+              continue
+            seen.add(k)
+            uniq.append(r)
+          rows = sorted(uniq, key=lambda r: (r[1], r[2], r[3], r[4], r[0]))
+
+          downloads = sum(1 for r in rows if r[0] in ("ADD","UPDATE","FULL","KEEP_HF"))
+          if max_pkgs > 0 and downloads > max_pkgs:
+            print(f"::error::Plan needs {downloads} downloads, above max_packages={max_pkgs}. Use dry_run=true to inspect, or set max_packages=0.", file=sys.stderr)
+            sys.exit(1)
+
+          with open(work + "/plan.tsv", "w") as f:
+            for r in rows:
+              f.write("\t".join(str(x) for x in r) + "\n")
+
+          print(f">>> TOTAL plan rows: {len(rows)}  (downloadable={downloads})")
+          cnt = Counter((r[0], r[1], r[3]) for r in rows)
+          for (act, target, comp), n in sorted(cnt.items()):
+            print(f"    {act:8s} {target}/{comp}: {n}")
+
+          if dry:
+            print(">>> DRY RUN — no downloads, no HF writes")
+            for r in rows[:50]:
+              print(f"    {r[0]:8s} {r[1]}/{r[3]}: {r[4]} {r[6]} -> {r[5]}")
+            if len(rows) > 50:
+              print(f"    ... and {len(rows)-50} more")
+          PYEOF
+          python3 /tmp/plan.py
+
+      - name: Prefetch main Packages (TUR fallback)
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 --retry-delay 2 --max-time 180 \
+            -o "$WORK/Packages-main" \
+            "https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages" \
+            || { echo "::warning::could not prefetch main Packages"; : > "$WORK/Packages-main"; }
+
+      - name: Download and patch changed debs
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/patch_dir.py << 'PYEOF'
+          import os, sys
+          root = sys.argv[1]
+          for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+            for d in dirnames:
+              if 'com.termux' in d:
+                old_path = os.path.join(dirpath, d)
+                new_path = os.path.join(dirpath, d.replace('com.termux', 'app.xodos2'))
+                try:
+                  os.rename(old_path, new_path)
+                except Exception:
+                  pass
+          old_ascii = b"com.termux"
+          new_ascii = b"app.xodos2"
+          old_le = "com.termux".encode("utf-16-le")
+          new_le = "app.xodos2".encode("utf-16-le")
+          old_be = "com.termux".encode("utf-16-be")
+          new_be = "app.xodos2".encode("utf-16-be")
+          for dirpath, _, filenames in os.walk(root, followlinks=False):
+            for filename in filenames:
+              if filename.endswith(('.gz','.xz','.zst','.bz2','.lz4','.lzma','.zip','.jar','.png','.jpg','.jpeg','.gif','.webp','.ico')):
+                continue
+              filepath = os.path.join(dirpath, filename)
+              try:
+                with open(filepath, 'rb') as f:
+                  data = f.read()
+              except Exception:
+                continue
+              changed = False
+              if old_ascii in data:
+                data = data.replace(old_ascii, new_ascii); changed = True
+              if old_le in data:
+                data = data.replace(old_le, new_le); changed = True
+              if old_be in data:
+                data = data.replace(old_be, new_be); changed = True
+              if changed:
+                try:
+                  with open(filepath, 'wb') as f:
+                    f.write(data)
+                except Exception:
+                  pass
+          PYEOF
+
+          cat > /tmp/patch_one.sh << 'EOS'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          src="$1"; dst="$2"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          magic="$(head -c 8 "$src" 2>/dev/null || true)"
+          if [ "$magic" != "!<arch>" ]; then
+            echo "NOT-A-DEB" >&2; exit 2
+          fi
+          if ! dpkg-deb -R "$src" "$tmp" 2>"$tmp/dpkg.err"; then
+            echo "EXTRACT-FAIL" >&2; cat "$tmp/dpkg.err" >&2; exit 3
+          fi
+          python3 /tmp/patch_dir.py "$tmp"
+          if [ -d "$tmp/DEBIAN" ]; then
+            for s in preinst postinst prerm postrm config; do
+              [ -f "$tmp/DEBIAN/$s" ] && chmod 0755 "$tmp/DEBIAN/$s" || true
+            done
+            for s in control conffiles md5sums shlibs symbols templates triggers; do
+              [ -f "$tmp/DEBIAN/$s" ] && chmod 0644 "$tmp/DEBIAN/$s" || true
+            done
+            if [ -f "$tmp/DEBIAN/conffiles" ]; then
+              : > "$tmp/DEBIAN/conffiles.new"
+              while IFS= read -r line || [ -n "$line" ]; do
+                line="${line%$'\r'}"
+                case "$line" in
+                  ""|\#*) printf '%s\n' "$line" >> "$tmp/DEBIAN/conffiles.new"; continue ;;
+                esac
+                rel="${line#/}"
+                if [ -e "$tmp/$rel" ] || [ -L "$tmp/$rel" ]; then
+                  printf '%s\n' "$line" >> "$tmp/DEBIAN/conffiles.new"
+                fi
+              done < "$tmp/DEBIAN/conffiles"
+              mv "$tmp/DEBIAN/conffiles.new" "$tmp/DEBIAN/conffiles"
+            fi
+          fi
+          if [ -d "$tmp/data" ]; then
+            find "$tmp/data" -type d -print0 2>/dev/null | while IFS= read -r -d '' d; do
+              cur="$(stat -c '%a' "$d" 2>/dev/null || echo 755)"
+              if [ $((0$cur & 0700)) -ne 0700 ]; then
+                chmod u+rwx "$d" 2>/dev/null || true
+              fi
+            done || true
+          fi
+          mkdir -p "$(dirname "$dst")"
+          if dpkg-deb --root-owner-group -b "$tmp" "$dst" >/dev/null 2>&1; then
+            echo "OK"; exit 0
+          fi
+          rm -f "$dst"
+          if dpkg-deb --root-owner-group -Zgzip -b "$tmp" "$dst" >/dev/null 2>&1; then
+            echo "OK-GZIP"; exit 0
+          fi
+          rm -f "$dst"
+          if dpkg-deb -b "$tmp" "$dst" >/dev/null 2>&1; then
+            echo "OK-NOROG"; exit 0
+          fi
+          echo "PACK-FAIL" >&2; exit 4
+          EOS
+          chmod +x /tmp/patch_one.sh
+
+          cat > /tmp/fetch_and_patch.py << 'PYEOF'
+          import os, sys, urllib.request, subprocess, concurrent.futures
+
+          work = os.environ["WORK"]
+          token = os.environ.get("HF_TOKEN", "")
+          patch_prefix = os.environ.get("PATCH_PREFIX", "true").lower() == "true"
+
+          plan_path = work + "/plan.tsv"
+          if not os.path.exists(plan_path) or os.path.getsize(plan_path) == 0:
+            print(">>> plan empty — nothing to fetch")
+            sys.exit(0)
+
+          plan = [l.rstrip("\n").split("\t") for l in open(plan_path) if l.strip()]
+          ACTION,TARGET,DIST,COMP,PKG,NEWVER,OLDVER,URL,FILENAME,HFREL,OLDREL,REPOKEY,PURL,BASE = range(14)
+
+          def parse_packages(text):
+            stanzas = {}
+            buf = []
+            def flush():
+              nonlocal buf
+              if buf:
+                d = {}
+                for l in buf:
+                  l = l.rstrip("\r")
+                  if ": " in l:
+                    k, v = l.split(": ", 1)
+                    d[k.strip()] = v.strip()
+                if "Package" in d:
+                  stanzas[d["Package"]] = d
+                buf = []
+            for line in text.splitlines():
+              if line.strip() == "":
+                flush()
+              else:
+                buf.append(line)
+            flush()
+            return stanzas
+
+          main_map = {}
+          mp = work + "/Packages-main"
+          if os.path.exists(mp) and os.path.getsize(mp) > 0:
+            try:
+              main_map = parse_packages(open(mp, errors="replace").read())
+            except Exception:
+              main_map = {}
+
+          def local_path(r):
+            return os.path.join(work, "debs", r[TARGET], r[COMP], r[PKG], r[FILENAME])
+
+          def download_url(url, auth=False, timeout=600):
+            headers = {"User-Agent": "xodos-sync/1.0"}
+            if auth and token:
+              headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+              return r.read()
+
+          def fetch_one(r):
+            action,target,dist,comp,pkg,newver,oldver,url,filename,hfrel,oldrel,repokey,purl,base = r
+            if action == "REMOVE":
+              return (action,target,comp,pkg,filename,"SKIP","")
+            outp = local_path(r)
+            os.makedirs(os.path.dirname(outp), exist_ok=True)
+            if os.path.exists(outp) and os.path.getsize(outp) > 8:
+              try:
+                with open(outp, "rb") as f:
+                  magic = f.read(8)
+                if magic == b"!<arch>" and subprocess.call(["dpkg-deb","-I",outp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+                  return (action,target,comp,pkg,filename,"CACHED","")
+              except Exception:
+                pass
+            tmp = outp + ".tmp"
+            try:
+              data = None
+              try:
+                data = download_url(url, auth=(action == "KEEP_HF"))
+              except Exception as e:
+                if action != "KEEP_HF" and pkg in main_map:
+                  fn = main_map[pkg].get("Filename", "")
+                  if fn:
+                    fb = fn if fn.startswith("http") else "https://packages-cf.termux.dev/apt/termux-main/" + fn.lstrip("/")
+                    try:
+                      data = download_url(fb, auth=False)
+                      print(f">>> MAIN-FALLBACK {repokey}/{pkg} -> {fb}", file=sys.stderr)
+                    except Exception as e2:
+                      raise RuntimeError(f"download failed: {e}; fallback failed: {e2}")
+                else:
+                  raise RuntimeError(f"download failed: {e}")
+              if not data or len(data) < 8 or data[:8] != b"!<arch>":
+                raise RuntimeError("not a valid .deb")
+              with open(tmp, "wb") as f:
+                f.write(data)
+              if action == "KEEP_HF" or not patch_prefix:
+                os.replace(tmp, outp)
+              else:
+                rc = subprocess.run(["bash","/tmp/patch_one.sh",tmp,outp], capture_output=True, text=True)
+                if rc.returncode != 0 or not os.path.exists(outp) or subprocess.call(["dpkg-deb","-I",outp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+                  raise RuntimeError(f"patch failed rc={rc.returncode} out={rc.stdout.strip()[-200:]} err={rc.stderr.strip()[-200:]}")
+              if os.path.exists(tmp):
+                os.remove(tmp)
+              return (action,target,comp,pkg,filename,"OK","")
+            except Exception as e:
+              try:
+                if os.path.exists(tmp):
+                  os.remove(tmp)
+              except Exception:
+                pass
+              return (action,target,comp,pkg,filename,"FAIL",str(e))
+
+          failures = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            results = list(ex.map(fetch_one, plan))
+          for action,target,comp,pkg,filename,status,err in results:
+            if status == "FAIL":
+              failures.append((action,target,comp,pkg,filename,err))
+          ok = sum(1 for r in results if r[5] in ("OK","CACHED","SKIP"))
+          print(f">>> fetch/patch results: {ok} ok/skip, {len(failures)} failed")
+          for f in failures[:30]:
+            print(f"    FAIL {f[0]} {f[1]}/{f[2]} {f[3]} ({f[4]}): {f[5]}")
+          if failures:
+            open(work + "/failures.txt", "w").write("\n".join("\t".join(map(str,f)) for f in failures))
+            sys.exit(1)
+          print(">>> all required packages fetched and patched")
+          PYEOF
+          python3 /tmp/fetch_and_patch.py
+
+      - name: Build dists metadata locally (and validate before any wipe/upload)
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/build.py << 'PYEOF'
+          import os, sys, gzip, subprocess, hashlib, shutil, urllib.request, urllib.error
+          from collections import defaultdict
+
+          work = os.environ["WORK"]
+          repo = os.environ["HF_REPO"]
+          token = os.environ.get("HF_TOKEN", "")
+          force = os.environ.get("FORCE_PUSH", "false").lower() == "true"
+          clean = os.environ.get("CLEAN_HF", "false").lower() == "true"
+          full_upload = force or clean
+
+          plan_path = work + "/plan.tsv"
+          if not os.path.exists(plan_path) or os.path.getsize(plan_path) == 0:
+            print(">>> plan empty — nothing to build")
+            sys.exit(0)
+
+          plan = [l.rstrip("\n").split("\t") for l in open(plan_path) if l.strip()]
+          ACTION,TARGET,DIST,COMP,PKG,NEWVER,OLDVER,URL,FILENAME,HFREL,OLDREL,REPOKEY,PURL,BASE = range(14)
+
+          DIST_COMPS = {
+            ("xodos-main","stable"): ["main"],
+            ("xodos-x11","x11"): ["main"],
+            ("xodos-root","root"): ["stable"],
+            ("xodos-glibc","glibc"): ["main"],
+            ("xodos-tur","tur-packages"): ["tur","tur-on-device","tur-continuous"],
+          }
+
+          def local_deb(r):
+            return os.path.join(work, "debs", r[TARGET], r[COMP], r[PKG], r[FILENAME])
+
+          def fetch_bytes(path):
+            url = f"https://huggingface.co/datasets/{repo}/resolve/main/{path}"
+            headers = {"User-Agent": "xodos-sync/1.0"}
+            if token:
+              headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as r:
+              return r.read()
+
+          def parse_stanzas(text):
+            stanzas = {}
+            order = []
+            buf = []
+            def flush():
+              nonlocal buf
+              if buf:
+                s = "\n".join(buf)
+                p = None
+                for l in buf:
+                  if l.startswith("Package: "):
+                    p = l.split(": ", 1)[1].strip()
+                    break
+                if p:
+                  stanzas[p] = s
+                  order.append(p)
+                buf = []
+            for line in text.splitlines():
+              if line.strip() == "":
+                flush()
+              else:
+                buf.append(line)
+            flush()
+            return stanzas, order
+
+          def stanza_for(deb_path, filename_field):
+            out = subprocess.check_output(["dpkg-deb","-f",deb_path], text=True)
+            ctl = [l for l in out.splitlines() if l.strip()]
+            ctl = [l for l in ctl if not l.startswith(("Filename:","Size:","MD5sum:","SHA1:","SHA256:"))]
+            data = open(deb_path, "rb").read()
+            ctl += [
+              f"Filename: {filename_field}",
+              f"Size: {len(data)}",
+              f"MD5sum: {hashlib.md5(data).hexdigest()}",
+              f"SHA1: {hashlib.sha1(data).hexdigest()}",
+              f"SHA256: {hashlib.sha256(data).hexdigest()}",
+            ]
+            return "\n".join(ctl)
+
+          def valid_stanza(s):
+            req = ("Package:","Version:","Filename:","Size:","MD5sum:","SHA1:","SHA256:")
+            return all(any(l.startswith(r) for l in s.splitlines()) for r in req)
+
+          shutil.rmtree(work + "/dist-tree", ignore_errors=True)
+          affected = sorted(set((r[TARGET], r[DIST]) for r in plan))
+
+          for target, dist in affected:
+            comps = DIST_COMPS.get((target, dist), [])
+            dist_dir = os.path.join(work, "dist-tree", target, "dists", dist)
+            os.makedirs(dist_dir, exist_ok=True)
+            built_comps = []
+            for comp in comps:
+              rows = [r for r in plan if r[TARGET]==target and r[DIST]==dist and r[COMP]==comp]
+              out_dir = os.path.join(dist_dir, comp, "binary-aarch64")
+              os.makedirs(out_dir, exist_ok=True)
+              if not rows:
+                if not full_upload:
+                  hfpath = f"{target}/dists/{dist}/{comp}/binary-aarch64/Packages.gz"
+                  try:
+                    gz = fetch_bytes(hfpath)
+                    text = gzip.decompress(gz)
+                    open(os.path.join(out_dir, "Packages"), "wb").write(text)
+                    open(os.path.join(out_dir, "Packages.gz"), "wb").write(gz)
+                    built_comps.append(comp)
+                    print(f">>> kept existing {target}/{dist}/{comp}")
+                  except Exception as e:
+                    print(f">>> no existing Packages for {target}/{dist}/{comp}: {e}")
+                continue
+
+              if full_upload:
+                stanzas = {}
+                for r in rows:
+                  if r[ACTION] == "REMOVE":
+                    continue
+                  deb = local_deb(r)
+                  if not os.path.exists(deb):
+                    raise SystemExit(f"missing local deb for {r[PKG]}: {deb}")
+                  filename_field = r[HFREL]
+                  stanzas[r[PKG]] = stanza_for(deb, filename_field)
+                order = sorted(stanzas.keys())
+              else:
+                hfpath = f"{target}/dists/{dist}/{comp}/binary-aarch64/Packages.gz"
+                try:
+                  gz = fetch_bytes(hfpath)
+                  stanzas, order = parse_stanzas(gzip.decompress(gz).decode("utf-8", errors="replace"))
+                except Exception:
+                  stanzas, order = {}, []
+                for r in rows:
+                  pkg = r[PKG]
+                  if r[ACTION] == "REMOVE":
+                    if pkg in stanzas:
+                      del stanzas[pkg]
+                      order = [p for p in order if p != pkg]
+                    continue
+                  deb = local_deb(r)
+                  if not os.path.exists(deb):
+                    raise SystemExit(f"missing local deb for {pkg}: {deb}")
+                  stanzas[pkg] = stanza_for(deb, r[HFREL])
+                  if pkg not in order:
+                    order.append(pkg)
+
+              for pkg, s in stanzas.items():
+                if not valid_stanza(s):
+                  raise SystemExit(f"invalid stanza for {pkg} in {target}/{dist}/{comp}")
+              text_out = "\n\n".join(stanzas[p] for p in order) + "\n"
+              gz_out = gzip.compress(text_out.encode("utf-8"), compresslevel=9)
+              open(os.path.join(out_dir, "Packages"), "w").write(text_out)
+              open(os.path.join(out_dir, "Packages.gz"), "wb").write(gz_out)
+              built_comps.append(comp)
+              print(f">>> built {target}/{dist}/{comp}: {len(stanzas)} package(s)")
+
+            comp_dirs = []
+            for comp in comps:
+              p = os.path.join(dist_dir, comp, "binary-aarch64", "Packages")
+              if os.path.exists(p) and os.path.getsize(p) > 0:
+                comp_dirs.append(comp)
+            if not comp_dirs:
+              print(f">>> skip Release {target}/{dist}: no comps")
+              continue
+            conf = os.path.join(work, f"apt-{target}-{dist}.conf")
+            with open(conf, "w") as f:
+              f.write('APT::FTPArchive::Release::Origin "xodos";\n')
+              f.write(f'APT::FTPArchive::Release::Label "xodos {target}/{dist}";\n')
+              f.write(f'APT::FTPArchive::Release::Suite "{dist}";\n')
+              f.write(f'APT::FTPArchive::Release::Codename "{dist}";\n')
+              f.write('APT::FTPArchive::Release::Architectures "aarch64";\n')
+              f.write(f'APT::FTPArchive::Release::Components "{" ".join(comp_dirs)}";\n')
+              f.write(f'APT::FTPArchive::Release::Description "xodos {target} ({dist})";\n')
+            rel = os.path.join(dist_dir, "Release")
+            with open(rel, "w") as f:
+              subprocess.run(["apt-ftparchive", "-c", conf, "release", dist_dir], stdout=f, check=True)
+            shutil.copy(rel, os.path.join(dist_dir, "InRelease"))
+            print(f">>> Release built for {target}/{dist} comps={comp_dirs}")
+
+          with open(work + "/affected_dists.tsv", "w") as f:
+            for target, dist in affected:
+              comps = [c for c in DIST_COMPS.get((target, dist), [])
+                       if os.path.exists(os.path.join(work, "dist-tree", target, "dists", dist, c, "binary-aarch64", "Packages"))]
+              f.write(f"{target}\t{dist}\t{','.join(comps)}\n")
+
+          with open(work + "/verify_debs.tsv", "w") as f:
+            for r in plan:
+              if r[ACTION] == "REMOVE":
+                continue
+              f.write(f"{r[TARGET]}\t{r[TARGET]}/{r[HFREL]}\n")
+
+          if full_upload:
+            targets = sorted(set(r[TARGET] for r in plan))
+            for target in targets:
+              ut = os.path.join(work, "upload-target", target)
+              shutil.rmtree(ut, ignore_errors=True)
+              os.makedirs(ut, exist_ok=True)
+              for r in plan:
+                if r[TARGET] != target or r[ACTION] == "REMOVE":
+                  continue
+                deb = local_deb(r)
+                if not os.path.exists(deb):
+                  raise SystemExit(f"missing local deb for upload: {deb}")
+                dst = os.path.join(ut, r[HFREL])
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(deb, dst)
+              src_dists = os.path.join(work, "dist-tree", target, "dists")
+              if os.path.isdir(src_dists):
+                shutil.copytree(src_dists, os.path.join(ut, "dists"))
+              print(f">>> upload-target prepared: {ut}")
+          PYEOF
+          python3 /tmp/build.py
+
+      - name: Upload to Hugging Face (safe commit or wipe-before-upload)
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/upload.py << 'PYEOF'
+          import os, sys, time, shutil
+          from huggingface_hub import HfApi, CommitOperationAdd, CommitOperationDelete
+
+          work = os.environ["WORK"]
+          repo = os.environ["HF_REPO"]
+          token = os.environ["HF_TOKEN"]
+          force = os.environ.get("FORCE_PUSH", "false").lower() == "true"
+          clean = os.environ.get("CLEAN_HF", "false").lower() == "true"
+          full_upload = force or clean
+
+          plan_path = work + "/plan.tsv"
+          if not os.path.exists(plan_path) or os.path.getsize(plan_path) == 0:
+            print(">>> plan empty — nothing to upload")
+            sys.exit(0)
+
+          plan = [l.rstrip("\n").split("\t") for l in open(plan_path) if l.strip()]
+          ACTION,TARGET,DIST,COMP,PKG,NEWVER,OLDVER,URL,FILENAME,HFREL,OLDREL,REPOKEY,PURL,BASE = range(14)
+
+          api = HfApi()
+          os.environ["HF_TOKEN"] = token
+          api.create_repo(repo_id=repo, repo_type="dataset", exist_ok=True, token=token)
+
+          def upload_folder_any(folder_path, path_in_repo, label):
+            if hasattr(api, "upload_large_folder"):
+              try:
+                print(f"    [{label}] upload_large_folder")
+                api.upload_large_folder(
+                  folder_path=folder_path, repo_id=repo,
+                  repo_type="dataset", path_in_repo=path_in_repo, num_workers=4
+                )
+                return
+              except TypeError:
+                pass
+            print(f"    [{label}] upload_folder")
+            api.upload_folder(
+              folder_path=folder_path, repo_id=repo, repo_type="dataset",
+              path_in_repo=path_in_repo, token=token, commit_message=f"Upload {path_in_repo}"
+            )
+
+          def local_deb(r):
+            return os.path.join(work, "debs", r[TARGET], r[COMP], r[PKG], r[FILENAME])
+
+          if clean:
+            print("::warning::CLEAN_HF=true — deleting entire HF repo before upload")
+            try:
+              api.delete_repo(repo_id=repo, repo_type="dataset", token=token)
+            except Exception as e:
+              print(f">>> WARN delete_repo: {e}")
+            api.create_repo(repo_id=repo, repo_type="dataset", exist_ok=True, token=token)
+
+          if full_upload:
+            targets = sorted(set(r[TARGET] for r in plan))
+            for target in targets:
+              if not clean:
+                print(f">>> wiping target subtree on HF: {target}/**")
+                try:
+                  api.delete_files(
+                    repo_id=repo, repo_type="dataset",
+                    delete_patterns=[f"{target}/**"], token=token,
+                    commit_message=f"Wipe {target} before upload"
+                  )
+                except Exception as e:
+                  print(f">>> WARN delete_files target {target}: {e}")
+              ut = os.path.join(work, "upload-target", target)
+              pool_dir = os.path.join(ut, "pool")
+              dists_dir = os.path.join(ut, "dists")
+              if os.path.isdir(pool_dir):
+                upload_folder_any(pool_dir, f"{target}/pool", f"pool {target}")
+              if os.path.isdir(dists_dir):
+                upload_folder_any(dists_dir, f"{target}/dists", f"dists {target}")
+              print(f">>> uploaded target {target}")
+            sys.exit(0)
+
+          # Incremental mode: atomic commit per target/dist
+          hf_files = set(api.list_repo_files(repo_id=repo, repo_type="dataset", token=token))
+          groups = {}
+          for r in plan:
+            groups.setdefault((r[TARGET], r[DIST]), []).append(r)
+
+          for (target, dist), rows in sorted(groups.items()):
+            ops = []
+            for r in rows:
+              action = r[ACTION]
+              comp = r[COMP]
+              pkg = r[PKG]
+              if action == "REMOVE":
+                old_rel = r[OLDREL]
+                prefix = f"{target}/pool/{comp}/{pkg[0].lower()}/{pkg}/"
+                existing = [f for f in hf_files if f.startswith(prefix)]
+                if old_rel:
+                  old_full = f"{target}/{old_rel}"
+                  if old_full not in existing:
+                    existing.append(old_full)
+                for f in existing:
+                  ops.append(CommitOperationDelete(path_in_repo=f))
+                continue
+              if action == "KEEP_HF":
+                continue
+              deb = local_deb(r)
+              if not os.path.exists(deb):
+                raise SystemExit(f"missing local deb for upload: {deb}")
+              new_hf = f"{target}/{r[HFREL]}"
+              prefix = f"{target}/pool/{comp}/{pkg[0].lower()}/{pkg}/"
+              existing = [f for f in hf_files if f.startswith(prefix)]
+              for f in existing:
+                if f != new_hf:
+                  ops.append(CommitOperationDelete(path_in_repo=f))
+              ops.append(CommitOperationAdd(path_in_repo=new_hf, path_or_fileobj=deb))
+              old_rel = r[OLDREL]
+              if old_rel:
+                old_full = f"{target}/{old_rel}"
+                if old_full != new_hf and old_full not in existing:
+                  ops.append(CommitOperationDelete(path_in_repo=old_full))
+
+            dist_root = os.path.join(work, "dist-tree", target, "dists", dist)
+            if os.path.isdir(dist_root):
+              for root, _, files in os.walk(dist_root):
+                for fn in files:
+                  lp = os.path.join(root, fn)
+                  rel = os.path.relpath(lp, dist_root)
+                  hf_path = f"{target}/dists/{dist}/{rel}"
+                  ops.append(CommitOperationAdd(path_in_repo=hf_path, path_or_fileobj=lp))
+
+            if not ops:
+              continue
+            print(f">>> committing {target}/{dist}: {len(ops)} operation(s)")
+            api.create_commit(
+              repo_id=repo, repo_type="dataset", token=token,
+              commit_message=f"Sync {target}/{dist}",
+              operations=ops
+            )
+            print(f">>> committed {target}/{dist}")
+          PYEOF
+          python3 /tmp/upload.py
+
+      - name: Verify uploaded URLs
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/verify.py << 'PYEOF'
+          import os, sys, urllib.request, urllib.error, time
+
+          work = os.environ["WORK"]
+          repo = os.environ["HF_REPO"]
+          token = os.environ.get("HF_TOKEN", "")
+
+          def check(path):
+            url = f"https://huggingface.co/datasets/{repo}/resolve/main/{path}?t={int(time.time())}"
+            headers = {"User-Agent": "xodos-verify/1.0"}
+            if token:
+              headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(url, headers=headers)
+            try:
+              with urllib.request.urlopen(req, timeout=60) as r:
+                r.read(1)
+                return r.status
+            except urllib.error.HTTPError as e:
+              return e.code
+            except Exception:
+              return "ERR"
+
+          fail = 0
+          total = 0
+          if os.path.exists(work + "/affected_dists.tsv"):
+            for line in open(work + "/affected_dists.tsv"):
+              if not line.strip():
+                continue
+              target, dist, comps = line.rstrip("\n").split("\t")
+              paths = [f"{target}/dists/{dist}/Release", f"{target}/dists/{dist}/InRelease"]
+              for c in [x for x in comps.split(",") if x]:
+                paths.append(f"{target}/dists/{dist}/{c}/binary-aarch64/Packages.gz")
+              for p in paths:
+                total += 1
+                code = check(p)
+                print(f"  {code}  {p}")
+                if code != 200:
+                  fail += 1
+          if os.path.exists(work + "/verify_debs.tsv"):
+            for line in open(work + "/verify_debs.tsv"):
+              if not line.strip():
+                continue
+              target, full = line.rstrip("\n").split("\t")
+              total += 1
+              code = check(full)
+              print(f"  {code}  {full}")
+              if code != 200:
+                fail += 1
+          print(f">>> verify: {total-fail}/{total} OK, fail={fail}")
+          if fail:
+            sys.exit(1)
+          PYEOF
+          python3 /tmp/verify.py
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Sync Updates to Hugging Face"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| **HF repo** | \`$HF_REPO\` |"
+            echo "| **Dry run** | \`$DRY_RUN\` |"
+            echo "| **Repos** | \`$REPOS_IN\` |"
+            echo "| **Wipe before upload** | \`$FORCE_PUSH\` |"
+            echo "| **Clean HF** | \`$CLEAN_HF\` |"
+            echo "| **Prune removed** | \`$PRUNE\` |"
+            echo ""
+            if [ -s "$WORK/plan.tsv" ]; then
+              echo "### Plan counts"
+              echo '```'
+              awk -F'\t' '{k=$1"\t"$2"\t"$4; c[k]++} END {for(k in c) print c[k]"\t"k}' "$WORK/plan.tsv" | sort -k2,4
+              echo '```'
+              echo ""
+              echo "### First 40 plan rows"
+              echo '```'
+              head -40 "$WORK/plan.tsv" | cut -f1,2,4,5,7,6
+              echo '```'
+            else
+              echo "No plan rows."
+            fi
+            if [ -s "$WORK/failures.txt" ]; then
+              echo ""
+              echo "### Failures"
+              echo '```'
+              head -30 "$WORK/failures.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

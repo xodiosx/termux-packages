@@ -4,26 +4,26 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub release tag containing custom .deb assets"
+        description: "GitHub release tag with custom assets (.deb + optional 'pkg' wrapper)"
         required: true
       source_repo:
         description: "GitHub repo hosting the release (owner/name)"
         required: true
-        default: "XoDosapp/xodos2-packages"
+        default: "xodiosx/termux-packages"
       custom_target:
         description: "HF target folder (only this subtree is touched)"
         required: true
         default: "xodos-custom"
       dist:
-        description: "APT distribution name"
+        description: "APT distribution for custom repo"
         required: true
         default: "custom"
       comp:
-        description: "APT component name"
+        description: "APT component for custom repo"
         required: true
         default: "main"
       patch_prefix:
-        description: "Patch com.termux -> app.xodos2 in .deb files (enable only if release debs are unpatched)"
+        description: "Patch com.termux -> app.xodos2 in downloaded .debs"
         type: boolean
         default: false
       wipe_custom:
@@ -34,6 +34,10 @@ on:
         description: "Report only — no downloads, no wipe, no HF writes"
         type: boolean
         default: true
+      bump_suffix:
+        description: "Version suffix added to modified apt/termux-tools so they beat xodos-main"
+        required: true
+        default: "+xodos2"
 
 permissions:
   contents: read
@@ -57,11 +61,12 @@ jobs:
       PATCH_PREFIX: ${{ inputs.patch_prefix }}
       WIPE_CUSTOM: ${{ inputs.wipe_custom }}
       DRY_RUN: ${{ inputs.dry_run }}
+      BUMP_SUFFIX: ${{ inputs.bump_suffix }}
       WORK: ${{ github.workspace }}/work
       HF_HUB_DISABLE_TELEMETRY: "1"
 
     steps:
-      - name: Check inputs
+      - name: Check inputs and safety
         run: |
           set -euo pipefail
           echo "HF_REPO=$HF_REPO"
@@ -70,9 +75,14 @@ jobs:
           echo "CUSTOM_TARGET=$CUSTOM_TARGET"
           echo "DIST=$DIST COMP=$COMP"
           echo "PATCH_PREFIX=$PATCH_PREFIX WIPE_CUSTOM=$WIPE_CUSTOM DRY_RUN=$DRY_RUN"
+          echo "BUMP_SUFFIX=$BUMP_SUFFIX"
           [ -n "${HF_REPO:-}" ] || { echo "::error::HF_REPO_ID2 is empty"; exit 1; }
           [ -n "${HF_TOKEN:-}" ] || { echo "::error::HF_TOKENXODI is empty"; exit 1; }
           [ -n "${RELEASE_TAG:-}" ] || { echo "::error::release_tag is empty"; exit 1; }
+          if echo "$HF_REPO" | grep -qi '^xodiosx/'; then
+            echo "::error::HF_REPO points to old xodiosx account. Refusing to run."
+            exit 1
+          fi
           case "$CUSTOM_TARGET" in
             xodos-*) ;;
             *) echo "::error::custom_target must start with xodos- (e.g. xodos-custom)"; exit 1 ;;
@@ -86,54 +96,188 @@ jobs:
           sudo apt-get install -y -qq binutils xz-utils zstd dpkg-dev apt-utils gzip jq curl ca-certificates python3-pip
           pip install -q --upgrade "huggingface_hub>=0.30.0"
 
-      - name: Plan release assets (list .deb files)
+      - name: Plan release assets
         run: |
           set -euo pipefail
           echo ">>> fetching asset list for $SRC_REPO release $RELEASE_TAG"
           gh release view "$RELEASE_TAG" --repo "$SRC_REPO" --json assets --jq '.assets[].name' \
-            | grep -E '\.deb$' | sort -u > "$WORK/assets.txt" || true
-          total=$(wc -l < "$WORK/assets.txt")
-          echo ">>> release .deb assets: $total"
-          if [ "$total" -eq 0 ]; then
-            echo "::error::no .deb assets found in release $RELEASE_TAG"
-            exit 1
+            | sort -u > "$WORK/all-assets.txt" || true
+          grep -E '\.deb$' "$WORK/all-assets.txt" > "$WORK/deb-assets.txt" || true
+          total_debs=$(wc -l < "$WORK/deb-assets.txt")
+          echo ">>> release .deb assets: $total_debs"
+
+          # detect pkg wrapper script asset (non-deb)
+          PKG_ASSET="$(grep -vE '\.deb$' "$WORK/all-assets.txt" | grep -E '^(pkg|pkg\.sh|pkg-wrapper.*|pkg_wrapper.*)$' | head -1 || true)"
+          if [ -z "$PKG_ASSET" ]; then
+            PKG_ASSET="$(grep -vE '\.deb$' "$WORK/all-assets.txt" | grep -iE '(^|/)(pkg|pkg-wrapper)(\.sh)?$' | head -1 || true)"
           fi
+          echo ">>> pkg wrapper asset: ${PKG_ASSET:-<none found>}"
+          echo "$PKG_ASSET" > "$WORK/pkg-asset.txt"
 
           {
-            echo "RELEASE_DEB_TOTAL=$total"
+            echo "RELEASE_DEB_TOTAL=$total_debs"
+            echo "PKG_WRAPPER_ASSET=${PKG_ASSET:-none}"
             echo "DRY_RUN=$DRY_RUN"
           } > "$WORK/stats_plan.txt"
 
-          echo ">>> first 40 assets:"
-          head -40 "$WORK/assets.txt" | sed 's/^/    /'
-          if [ "$total" -gt 40 ]; then
-            echo "    ... and $((total - 40)) more"
+          if [ "$total_debs" -eq 0 ]; then
+            echo "::error::no .deb assets found in release $RELEASE_TAG"
+            exit 1
           fi
-
+          echo ">>> first 40 .deb assets:"
+          head -40 "$WORK/deb-assets.txt" | sed 's/^/    /'
+          if [ "$total_debs" -gt 40 ]; then
+            echo "    ... and $((total_debs - 40)) more"
+          fi
           if [ "$DRY_RUN" = "true" ]; then
             echo ">>> DRY RUN — no downloads, no wipe, no HF writes"
           fi
 
-      - name: Download .deb assets from GitHub release
+      - name: Download release assets
         if: ${{ inputs.dry_run == false }}
         run: |
           set -euo pipefail
           tmpdir=$(mktemp -d)
-          echo ">>> downloading .deb assets from $SRC_REPO@$RELEASE_TAG ..."
+          echo ">>> downloading *.deb from $SRC_REPO@$RELEASE_TAG ..."
           gh release download "$RELEASE_TAG" --repo "$SRC_REPO" --pattern "*.deb" --dir "$tmpdir"
           n=$(find "$tmpdir" -maxdepth 1 -name '*.deb' | wc -l)
           echo ">>> downloaded $n .deb file(s)"
-          if [ "$n" -eq 0 ]; then
-            echo "::error::no .deb downloaded"
-            exit 1
-          fi
+          [ "$n" -eq 0 ] && { echo "::error::no .deb downloaded"; exit 1; }
           mv "$tmpdir"/*.deb "$WORK/debs/"
           rm -rf "$tmpdir"
+
+          PKG_ASSET="$(cat "$WORK/pkg-asset.txt" || true)"
+          rm -f "$WORK/pkg_wrapper"
+          if [ -n "${PKG_ASSET:-}" ] && [ "$PKG_ASSET" != "none" ]; then
+            echo ">>> downloading pkg wrapper asset: $PKG_ASSET"
+            if gh release download "$RELEASE_TAG" --repo "$SRC_REPO" --pattern "$PKG_ASSET" --dir "$WORK" 2>/dev/null; then
+              # rename to canonical path
+              if [ -f "$WORK/$PKG_ASSET" ]; then
+                mv "$WORK/$PKG_ASSET" "$WORK/pkg_wrapper"
+                chmod 0755 "$WORK/pkg_wrapper"
+                echo ">>> pkg wrapper saved: $WORK/pkg_wrapper"
+              fi
+            else
+              echo "::warning::failed to download pkg wrapper asset $PKG_ASSET"
+            fi
+          else
+            echo "::warning::no pkg wrapper asset found in release (will keep pkg inside termux-tools)"
+          fi
+
           echo ">>> files in $WORK/debs:"
           ls -1 "$WORK/debs" | sed 's/^/    /'
           {
             echo "DOWNLOADED_TOTAL=$n"
+            echo "PKG_WRAPPER_PRESENT=$([ -s "$WORK/pkg_wrapper" ] && echo yes || echo no)"
           } > "$WORK/stats_download.txt"
+
+      - name: Ensure termux-tools and apt debs exist
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/ensure_core.py << 'PYEOF'
+          import os, sys, gzip, urllib.request, subprocess, pathlib
+
+          work = pathlib.Path(os.environ["WORK"])
+          repo = os.environ["HF_REPO"]
+          token = os.environ.get("HF_TOKEN", "")
+          debs_dir = work / "debs"
+
+          def list_pkgs():
+            pkgs = {}
+            for deb in debs_dir.glob("*.deb"):
+              try:
+                p = subprocess.check_output(["dpkg-deb","-f",str(deb),"Package"], text=True).strip()
+                v = subprocess.check_output(["dpkg-deb","-f",str(deb),"Version"], text=True).strip()
+                if p:
+                  pkgs.setdefault(p, []).append((v, deb))
+              except Exception:
+                pass
+            return pkgs
+
+          def fetch_bytes(url, auth=False):
+            headers = {"User-Agent": "Termux-Packages/1.0 xodos-custom"}
+            if auth and token:
+              headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=180) as r:
+              return r.read()
+
+          def parse_packages(text):
+            stanzas = {}
+            buf = []
+            def flush():
+              nonlocal buf
+              if buf:
+                d = {}
+                for l in buf:
+                  l = l.rstrip("\r")
+                  if ": " in l:
+                    k, v = l.split(": ", 1)
+                    d[k.strip()] = v.strip()
+                if "Package" in d:
+                  stanzas[d["Package"]] = d
+                buf = []
+            for line in text.splitlines():
+              if line.rstrip("\r") == "":
+                flush()
+              else:
+                buf.append(line)
+            flush()
+            return stanzas
+
+          pkgs = list_pkgs()
+          need = [p for p in ("termux-tools", "apt") if p not in pkgs]
+          print(f">>> existing core: termux-tools={'termux-tools' in pkgs} apt={'apt' in pkgs}; need={need}")
+          if not need:
+            sys.exit(0)
+
+          # try HF xodos-main first (already app.xodos2 patched)
+          hf_ok = False
+          official_stanzas = {}
+          try:
+            hf_gz_url = f"https://huggingface.co/datasets/{repo}/resolve/main/xodos-main/dists/stable/main/binary-aarch64/Packages.gz"
+            gz = fetch_bytes(hf_gz_url, auth=True)
+            hf_stanzas = parse_packages(gzip.decompress(gz).decode("utf-8", errors="replace"))
+            hf_ok = True
+          except Exception as e:
+            print(f">>> WARN cannot fetch HF xodos-main Packages.gz: {e}")
+            hf_stanzas = {}
+
+          # official fallback (needs prefix patch later)
+          need_official = []
+          for pkg in need:
+            if hf_ok and pkg in hf_stanzas:
+              fn = hf_stanzas[pkg].get("Filename", "")
+              if fn:
+                url = f"https://huggingface.co/datasets/{repo}/resolve/main/xodos-main/{fn}"
+                out = debs_dir / os.path.basename(fn)
+                print(f">>> fetching {pkg} from HF xodos-main: {fn}")
+                data = fetch_bytes(url, auth=True)
+                out.write_bytes(data)
+                print(f">>> saved {out.name} ({len(data)} bytes)")
+                continue
+            need_official.append(pkg)
+
+          if need_official:
+            print(f">>> falling back to official Termux main for: {need_official}")
+            official_url = "https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages"
+            official_text = fetch_bytes(official_url).decode("utf-8", errors="replace")
+            official_stanzas = parse_packages(official_text)
+            for pkg in need_official:
+              if pkg not in official_stanzas:
+                raise SystemExit(f"::error::cannot find {pkg} in HF or official Packages")
+              fn = official_stanzas[pkg].get("Filename", "")
+              url = "https://packages-cf.termux.dev/apt/termux-main/" + fn.lstrip("/")
+              out = debs_dir / os.path.basename(fn)
+              print(f">>> fetching {pkg} from official: {fn}")
+              data = fetch_bytes(url)
+              out.write_bytes(data)
+              print(f">>> saved {out.name} ({len(data)} bytes)")
+          print(">>> ensure_core done")
+          PYEOF
+          python3 /tmp/ensure_core.py
+          echo ">>> debs count after ensure_core: $(ls "$WORK/debs"/*.deb 2>/dev/null | wc -l)"
 
       - name: Patch prefix (optional)
         if: ${{ inputs.dry_run == false && inputs.patch_prefix == true }}
@@ -151,35 +295,25 @@ jobs:
                   os.rename(old_path, new_path)
                 except Exception:
                   pass
-          old_ascii = b"com.termux"
-          new_ascii = b"app.xodos2"
-          old_le = "com.termux".encode("utf-16-le")
-          new_le = "app.xodos2".encode("utf-16-le")
-          old_be = "com.termux".encode("utf-16-be")
-          new_be = "app.xodos2".encode("utf-16-be")
+          old_ascii = b"com.termux"; new_ascii = b"app.xodos2"
+          old_le = "com.termux".encode("utf-16-le"); new_le = "app.xodos2".encode("utf-16-le")
+          old_be = "com.termux".encode("utf-16-be"); new_be = "app.xodos2".encode("utf-16-be")
           for dirpath, _, filenames in os.walk(root, followlinks=False):
             for filename in filenames:
               if filename.endswith(('.gz','.xz','.zst','.bz2','.lz4','.lzma','.zip','.jar','.png','.jpg','.jpeg','.gif','.webp','.ico')):
                 continue
               filepath = os.path.join(dirpath, filename)
               try:
-                with open(filepath, 'rb') as f:
-                  data = f.read()
-              except Exception:
-                continue
+                with open(filepath, 'rb') as f: data = f.read()
+              except Exception: continue
               changed = False
-              if old_ascii in data:
-                data = data.replace(old_ascii, new_ascii); changed = True
-              if old_le in data:
-                data = data.replace(old_le, new_le); changed = True
-              if old_be in data:
-                data = data.replace(old_be, new_be); changed = True
+              if old_ascii in data: data = data.replace(old_ascii, new_ascii); changed = True
+              if old_le in data: data = data.replace(old_le, new_le); changed = True
+              if old_be in data: data = data.replace(old_be, new_be); changed = True
               if changed:
                 try:
-                  with open(filepath, 'wb') as f:
-                    f.write(data)
-                except Exception:
-                  pass
+                  with open(filepath, 'wb') as f: f.write(data)
+                except Exception: pass
           PYEOF
 
           cat > /tmp/patch_one.sh << 'EOS'
@@ -189,9 +323,7 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           magic="$(head -c 8 "$src" 2>/dev/null | tr -d '\n' || true)"
-          if [ "$magic" != "!<arch>" ]; then
-            echo "NOT-A-DEB" >&2; exit 2
-          fi
+          [ "$magic" != "!<arch>" ] && { echo "NOT-A-DEB" >&2; exit 2; }
           if ! dpkg-deb -R "$src" "$tmp" 2>"$tmp/dpkg.err"; then
             echo "EXTRACT-FAIL" >&2; cat "$tmp/dpkg.err" >&2; exit 3
           fi
@@ -262,6 +394,170 @@ jobs:
             echo "PATCHED_FAIL=$fail"
           } > "$WORK/stats_patch.txt"
           echo ">>> patched ok=$ok fail=$fail"
+
+      - name: Modify termux-tools and apt for XoDos HF repos
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/modify_core.py << 'PYEOF'
+          import os, sys, re, subprocess, shutil, pathlib
+
+          work = pathlib.Path(os.environ["WORK"])
+          repo = os.environ["HF_REPO"]
+          dist = os.environ["DIST"]
+          comp = os.environ["COMP"]
+          target = os.environ["CUSTOM_TARGET"]
+          suffix = os.environ.get("BUMP_SUFFIX", "+xodos2")
+          pkg_wrapper = work / "pkg_wrapper"
+          debs_dir = work / "debs"
+
+          def find_usr(tmp: pathlib.Path):
+            candidates = [
+              tmp / "data/data/app.xodos2/files/usr",
+              tmp / "data/data/com.termux/files/usr",
+            ]
+            for c in candidates:
+              if c.is_dir():
+                return c
+            # fallback glob data/data/*/files/usr
+            dd = tmp / "data/data"
+            if dd.is_dir():
+              for p in dd.glob("*/files/usr"):
+                if p.is_dir():
+                  return p
+            return None
+
+          def set_version(tmp: pathlib.Path):
+            ctl = tmp / "DEBIAN/control"
+            if not ctl.exists():
+              raise RuntimeError("missing DEBIAN/control")
+            lines = ctl.read_text().splitlines()
+            ver = ""
+            for l in lines:
+              if l.startswith("Version:"):
+                ver = l.split(":", 1)[1].strip()
+                break
+            if not ver:
+              raise RuntimeError("missing Version in control")
+            base = re.sub(r'\+xodos[0-9.]*$', '', ver)
+            new_ver = base + suffix
+            out_lines = []
+            for l in lines:
+              if l.startswith("Version:"):
+                out_lines.append(f"Version: {new_ver}")
+              else:
+                out_lines.append(l)
+            ctl.write_text("\n".join(out_lines) + "\n")
+            return new_ver
+
+          def repack(tmp: pathlib.Path, pkg: str, ver: str, arch: str):
+            out = debs_dir / f"{pkg}_{ver}_{arch}.deb"
+            tmp_out = out.with_suffix(".deb.new")
+            cmd = ["dpkg-deb", "--root-owner-group", "-Zxz", "-z1", "-b", str(tmp), str(tmp_out)]
+            if subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+              subprocess.run(["dpkg-deb", "--root-owner-group", "-b", str(tmp), str(tmp_out)], check=True)
+            os.replace(tmp_out, out)
+            return out
+
+          def process_deb(deb: pathlib.Path, pkg: str):
+            print(f">>> processing {pkg}: {deb.name}")
+            tmp = pathlib.Path(os.environ["WORK"]) / f"mod-{pkg}-{os.getpid()}"
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["dpkg-deb", "-R", str(deb), str(tmp)], check=True)
+
+            usr = find_usr(tmp)
+            if not usr:
+              raise RuntimeError(f"cannot find usr root in {deb.name}")
+
+            if pkg == "termux-tools":
+              mirrors = usr / "etc/termux/mirrors"
+              mirrors.mkdir(parents=True, exist_ok=True)
+              for p in mirrors.iterdir():
+                if p.is_dir():
+                  shutil.rmtree(p)
+                else:
+                  p.unlink()
+              default = mirrors / "default"
+              default.write_text(
+                "# This file is sourced by pkg\n"
+                "WEIGHT=10\n"
+                f'MAIN="https://huggingface.co/datasets/{repo}/resolve/main/xodos-main"\n'
+              )
+              print(f"    wrote {default.relative_to(tmp)}")
+              if pkg_wrapper.exists() and pkg_wrapper.stat().st_size > 0:
+                binp = usr / "bin"
+                binp.mkdir(parents=True, exist_ok=True)
+                dst = binp / "pkg"
+                shutil.copy2(pkg_wrapper, dst)
+                dst.chmod(0o755)
+                print(f"    replaced {dst.relative_to(tmp)} from pkg_wrapper")
+              else:
+                print("    WARN: no pkg_wrapper asset; kept existing usr/bin/pkg")
+
+            if pkg == "apt":
+              apt_dir = usr / "etc/apt"
+              apt_dir.mkdir(parents=True, exist_ok=True)
+              sources = apt_dir / "sources.list"
+              content = (
+                f"deb [trusted=yes] https://huggingface.co/datasets/{repo}/resolve/main/xodos-main stable main\n"
+                f"deb [trusted=yes] https://huggingface.co/datasets/{repo}/resolve/main/xodos-x11 x11 main\n"
+                f"deb [trusted=yes] https://huggingface.co/datasets/{repo}/resolve/main/xodos-root root stable\n"
+                f"deb [trusted=yes] https://huggingface.co/datasets/{repo}/resolve/main/xodos-glibc glibc main\n"
+                f"deb [trusted=yes] https://huggingface.co/datasets/{repo}/resolve/main/xodos-tur tur-packages tur tur-on-device tur-continuous\n"
+                f"deb [trusted=yes] https://huggingface.co/datasets/{repo}/resolve/main/{target} {dist} {comp}\n"
+              )
+              sources.write_text(content)
+              print(f"    wrote {sources.relative_to(tmp)}")
+              d = apt_dir / "sources.list.d"
+              if d.is_dir():
+                for p in d.iterdir():
+                  if p.is_dir(): shutil.rmtree(p)
+                  else: p.unlink()
+                print(f"    cleared {d.relative_to(tmp)}")
+
+            # restore DEBIAN perms
+            dd = tmp / "DEBIAN"
+            if dd.is_dir():
+              for s in ("preinst","postinst","prerm","postrm","config"):
+                f = dd / s
+                if f.exists(): f.chmod(0o755)
+              for s in ("control","conffiles","md5sums","shlibs","symbols","templates","triggers"):
+                f = dd / s
+                if f.exists(): f.chmod(0o644)
+
+            new_ver = set_version(tmp)
+            arch = subprocess.check_output(["dpkg-deb","-f",str(deb),"Architecture"], text=True).strip() or "all"
+            new_out = repack(tmp, pkg, new_ver, arch)
+            shutil.rmtree(tmp, ignore_errors=True)
+            print(f"    -> {new_out.name} (version {new_ver})")
+            return new_out
+
+          # scan and modify termux-tools + apt
+          found = {}
+          for deb in sorted(debs_dir.glob("*.deb")):
+            try:
+              p = subprocess.check_output(["dpkg-deb","-f",str(deb),"Package"], text=True).strip()
+            except Exception:
+              continue
+            if p in ("termux-tools", "apt"):
+              found.setdefault(p, []).append(deb)
+
+          for pkg in ("termux-tools", "apt"):
+            if pkg not in found or not found[pkg]:
+              raise SystemExit(f"::error::missing {pkg} deb after ensure step")
+            # pick newest version if multiple
+            debs = found[pkg]
+            debs.sort(key=lambda d: subprocess.check_output(["dpkg-deb","-f",str(d),"Version"], text=True).strip())
+            chosen = debs[-1]
+            for extra in debs:
+              if extra != chosen:
+                extra.unlink()
+            new_out = process_deb(chosen, pkg)
+            chosen.unlink()
+            print(f">>> done {pkg} -> {new_out.name}")
+          PYEOF
+          python3 /tmp/modify_core.py
 
       - name: Build custom dists metadata
         if: ${{ inputs.dry_run == false }}
@@ -531,6 +827,7 @@ jobs:
             echo "| **Patch prefix** | \`$PATCH_PREFIX\` |"
             echo "| **Wipe custom** | \`$WIPE_CUSTOM\` |"
             echo "| **Dry run** | \`$DRY_RUN\` |"
+            echo "| **Bump suffix** | \`$BUMP_SUFFIX\` |"
             echo ""
             for f in stats_plan.txt stats_download.txt stats_patch.txt stats_build.txt stats_upload.txt; do
               if [ -s "$WORK/$f" ]; then

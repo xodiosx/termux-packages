@@ -141,7 +141,7 @@ jobs:
                   stanzas[d["Package"]] = d
                 buf = []
             for line in text.splitlines():
-              if line.strip() == "":
+              if line.rstrip("\r") == "":
                 flush()
               else:
                 buf.append(line)
@@ -408,16 +408,21 @@ jobs:
             done || true
           fi
           mkdir -p "$(dirname "$dst")"
+          # Native Termux format: data.tar.xz. Try fast xz first, then default xz, then dpkg default, then gzip.
+          if dpkg-deb --root-owner-group -Zxz -z1 -b "$tmp" "$dst" >/dev/null 2>&1; then
+            echo "OK-XZ-FAST"; exit 0
+          fi
+          rm -f "$dst"
+          if dpkg-deb --root-owner-group -Zxz -b "$tmp" "$dst" >/dev/null 2>&1; then
+            echo "OK-XZ"; exit 0
+          fi
+          rm -f "$dst"
           if dpkg-deb --root-owner-group -b "$tmp" "$dst" >/dev/null 2>&1; then
             echo "OK"; exit 0
           fi
           rm -f "$dst"
           if dpkg-deb --root-owner-group -Zgzip -b "$tmp" "$dst" >/dev/null 2>&1; then
             echo "OK-GZIP"; exit 0
-          fi
-          rm -f "$dst"
-          if dpkg-deb -b "$tmp" "$dst" >/dev/null 2>&1; then
-            echo "OK-NOROG"; exit 0
           fi
           echo "PACK-FAIL" >&2; exit 4
           EOS
@@ -457,7 +462,7 @@ jobs:
                   stanzas[d["Package"]] = d
                 buf = []
             for line in text.splitlines():
-              if line.strip() == "":
+              if line.rstrip("\r") == "":
                 flush()
               else:
                 buf.append(line)
@@ -591,7 +596,7 @@ jobs:
               elif dls == "CACHED": dl_cached += 1
               elif dls == "SKIP": dl_skip += 1
               elif dls == "FAIL": dl_fail += 1
-              if ps in ("OK","OK-GZIP","OK-NOROG","OK-CACHED"): patched_ok += 1
+              if ps in ("OK","OK-XZ-FAST","OK-XZ","OK-GZIP","OK-NOROG","OK-CACHED"): patched_ok += 1
               elif ps in ("SKIP","REMOVE","CACHED"): patched_skip += 1
 
               if done % 50 == 0 or done == total_plan:
@@ -612,7 +617,7 @@ jobs:
             if r[5] == "OK": per[k]["dl_new"] += 1
             if r[5] == "CACHED": per[k]["dl_cached"] += 1
             if r[5] == "FAIL": per[k]["dl_fail"] += 1
-            if r[6] in ("OK","OK-GZIP","OK-NOROG","OK-CACHED"): per[k]["patched"] += 1
+            if r[6] in ("OK","OK-XZ-FAST","OK-XZ","OK-GZIP","OK-NOROG","OK-CACHED"): per[k]["patched"] += 1
             if r[6] == "FAIL": per[k]["patch_fail"] += 1
 
           with open(work + "/stats_fetch.txt", "w") as f:
@@ -719,7 +724,7 @@ jobs:
                   order.append(p)
                 buf = []
             for line in text.splitlines():
-              if line.strip() == "":
+              if line.rstrip("\r") == "":
                 flush()
               else:
                 buf.append(line)
@@ -742,7 +747,8 @@ jobs:
 
           def valid_stanza(s):
             req = ("Package:","Version:","Filename:","Size:","MD5sum:","SHA1:","SHA256:")
-            return all(any(l.startswith(r) for l in s.splitlines()) for r in req)
+            missing = [r for r in req if not any(l.startswith(r) for l in s.splitlines())]
+            return (len(missing) == 0), missing
 
           shutil.rmtree(work + "/dist-tree", ignore_errors=True)
           affected = sorted(set((r[TARGET], r[DIST]) for r in plan))
@@ -810,8 +816,10 @@ jobs:
                     print(f"    [{ridx}/{total_r}] stanzas updated (current total={len(stanzas)})")
 
               for pkg, s in stanzas.items():
-                if not valid_stanza(s):
-                  raise SystemExit(f"invalid stanza for {pkg} in {target}/{dist}/{comp}")
+                ok, missing = valid_stanza(s)
+                if not ok:
+                  print(f"::error::invalid stanza for {pkg} in {target}/{dist}/{comp}: missing {missing}", file=sys.stderr)
+                  raise SystemExit(f"invalid stanza for {pkg} in {target}/{dist}/{comp}: missing {missing}")
               text_out = "\n\n".join(stanzas[p] for p in order) + "\n"
               gz_out = gzip.compress(text_out.encode("utf-8"), compresslevel=9)
               open(os.path.join(out_dir, "Packages"), "w").write(text_out)

@@ -9,7 +9,7 @@ on:
       source_repo:
         description: "GitHub repo hosting the release (owner/name)"
         required: true
-        default: "xodiosx/termux-packages"
+        default: "XoDosapp/xodos2-packages"
       custom_target:
         description: "HF target folder (only this subtree is touched)"
         required: true

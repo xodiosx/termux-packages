@@ -1,0 +1,548 @@
+name: Build Custom APT Repo on Hugging Face
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub release tag containing custom .deb assets"
+        required: true
+      source_repo:
+        description: "GitHub repo hosting the release (owner/name)"
+        required: true
+        default: "xodiosx/termux-packages"
+      custom_target:
+        description: "HF target folder (only this subtree is touched)"
+        required: true
+        default: "xodos-custom"
+      dist:
+        description: "APT distribution name"
+        required: true
+        default: "custom"
+      comp:
+        description: "APT component name"
+        required: true
+        default: "main"
+      patch_prefix:
+        description: "Patch com.termux -> app.xodos2 in .deb files (enable only if release debs are unpatched)"
+        type: boolean
+        default: false
+      wipe_custom:
+        description: "Wipe xodos-custom/** on HF before upload (safe: only custom target)"
+        type: boolean
+        default: true
+      dry_run:
+        description: "Report only — no downloads, no wipe, no HF writes"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-custom-repo
+  cancel-in-progress: false
+
+jobs:
+  build-custom:
+    runs-on: ubuntu-24.04
+    env:
+      HF_REPO: ${{ vars.HF_REPO_ID2 }}
+      HF_TOKEN: ${{ secrets.HF_TOKENXODI }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SRC_REPO: ${{ inputs.source_repo }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      CUSTOM_TARGET: ${{ inputs.custom_target }}
+      DIST: ${{ inputs.dist }}
+      COMP: ${{ inputs.comp }}
+      PATCH_PREFIX: ${{ inputs.patch_prefix }}
+      WIPE_CUSTOM: ${{ inputs.wipe_custom }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      WORK: ${{ github.workspace }}/work
+      HF_HUB_DISABLE_TELEMETRY: "1"
+
+    steps:
+      - name: Check inputs
+        run: |
+          set -euo pipefail
+          echo "HF_REPO=$HF_REPO"
+          echo "SRC_REPO=$SRC_REPO"
+          echo "RELEASE_TAG=$RELEASE_TAG"
+          echo "CUSTOM_TARGET=$CUSTOM_TARGET"
+          echo "DIST=$DIST COMP=$COMP"
+          echo "PATCH_PREFIX=$PATCH_PREFIX WIPE_CUSTOM=$WIPE_CUSTOM DRY_RUN=$DRY_RUN"
+          [ -n "${HF_REPO:-}" ] || { echo "::error::HF_REPO_ID2 is empty"; exit 1; }
+          [ -n "${HF_TOKEN:-}" ] || { echo "::error::HF_TOKENXODI is empty"; exit 1; }
+          [ -n "${RELEASE_TAG:-}" ] || { echo "::error::release_tag is empty"; exit 1; }
+          case "$CUSTOM_TARGET" in
+            xodos-*) ;;
+            *) echo "::error::custom_target must start with xodos- (e.g. xodos-custom)"; exit 1 ;;
+          esac
+          mkdir -p "$WORK/debs" "$WORK/repo"
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils xz-utils zstd dpkg-dev apt-utils gzip jq curl ca-certificates python3-pip
+          pip install -q --upgrade "huggingface_hub>=0.30.0"
+
+      - name: Plan release assets (list .deb files)
+        run: |
+          set -euo pipefail
+          echo ">>> fetching asset list for $SRC_REPO release $RELEASE_TAG"
+          gh release view "$RELEASE_TAG" --repo "$SRC_REPO" --json assets --jq '.assets[].name' \
+            | grep -E '\.deb$' | sort -u > "$WORK/assets.txt" || true
+          total=$(wc -l < "$WORK/assets.txt")
+          echo ">>> release .deb assets: $total"
+          if [ "$total" -eq 0 ]; then
+            echo "::error::no .deb assets found in release $RELEASE_TAG"
+            exit 1
+          fi
+
+          {
+            echo "RELEASE_DEB_TOTAL=$total"
+            echo "DRY_RUN=$DRY_RUN"
+          } > "$WORK/stats_plan.txt"
+
+          echo ">>> first 40 assets:"
+          head -40 "$WORK/assets.txt" | sed 's/^/    /'
+          if [ "$total" -gt 40 ]; then
+            echo "    ... and $((total - 40)) more"
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo ">>> DRY RUN — no downloads, no wipe, no HF writes"
+          fi
+
+      - name: Download .deb assets from GitHub release
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          tmpdir=$(mktemp -d)
+          echo ">>> downloading .deb assets from $SRC_REPO@$RELEASE_TAG ..."
+          gh release download "$RELEASE_TAG" --repo "$SRC_REPO" --pattern "*.deb" --dir "$tmpdir"
+          n=$(find "$tmpdir" -maxdepth 1 -name '*.deb' | wc -l)
+          echo ">>> downloaded $n .deb file(s)"
+          if [ "$n" -eq 0 ]; then
+            echo "::error::no .deb downloaded"
+            exit 1
+          fi
+          mv "$tmpdir"/*.deb "$WORK/debs/"
+          rm -rf "$tmpdir"
+          echo ">>> files in $WORK/debs:"
+          ls -1 "$WORK/debs" | sed 's/^/    /'
+          {
+            echo "DOWNLOADED_TOTAL=$n"
+          } > "$WORK/stats_download.txt"
+
+      - name: Patch prefix (optional)
+        if: ${{ inputs.dry_run == false && inputs.patch_prefix == true }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/patch_dir.py << 'PYEOF'
+          import os, sys
+          root = sys.argv[1]
+          for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+            for d in dirnames:
+              if 'com.termux' in d:
+                old_path = os.path.join(dirpath, d)
+                new_path = os.path.join(dirpath, d.replace('com.termux', 'app.xodos2'))
+                try:
+                  os.rename(old_path, new_path)
+                except Exception:
+                  pass
+          old_ascii = b"com.termux"
+          new_ascii = b"app.xodos2"
+          old_le = "com.termux".encode("utf-16-le")
+          new_le = "app.xodos2".encode("utf-16-le")
+          old_be = "com.termux".encode("utf-16-be")
+          new_be = "app.xodos2".encode("utf-16-be")
+          for dirpath, _, filenames in os.walk(root, followlinks=False):
+            for filename in filenames:
+              if filename.endswith(('.gz','.xz','.zst','.bz2','.lz4','.lzma','.zip','.jar','.png','.jpg','.jpeg','.gif','.webp','.ico')):
+                continue
+              filepath = os.path.join(dirpath, filename)
+              try:
+                with open(filepath, 'rb') as f:
+                  data = f.read()
+              except Exception:
+                continue
+              changed = False
+              if old_ascii in data:
+                data = data.replace(old_ascii, new_ascii); changed = True
+              if old_le in data:
+                data = data.replace(old_le, new_le); changed = True
+              if old_be in data:
+                data = data.replace(old_be, new_be); changed = True
+              if changed:
+                try:
+                  with open(filepath, 'wb') as f:
+                    f.write(data)
+                except Exception:
+                  pass
+          PYEOF
+
+          cat > /tmp/patch_one.sh << 'EOS'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          src="$1"; dst="$2"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          magic="$(head -c 8 "$src" 2>/dev/null | tr -d '\n' || true)"
+          if [ "$magic" != "!<arch>" ]; then
+            echo "NOT-A-DEB" >&2; exit 2
+          fi
+          if ! dpkg-deb -R "$src" "$tmp" 2>"$tmp/dpkg.err"; then
+            echo "EXTRACT-FAIL" >&2; cat "$tmp/dpkg.err" >&2; exit 3
+          fi
+          python3 /tmp/patch_dir.py "$tmp"
+          if [ -d "$tmp/DEBIAN" ]; then
+            for s in preinst postinst prerm postrm config; do
+              [ -f "$tmp/DEBIAN/$s" ] && chmod 0755 "$tmp/DEBIAN/$s" || true
+            done
+            for s in control conffiles md5sums shlibs symbols templates triggers; do
+              [ -f "$tmp/DEBIAN/$s" ] && chmod 0644 "$tmp/DEBIAN/$s" || true
+            done
+            if [ -f "$tmp/DEBIAN/conffiles" ]; then
+              : > "$tmp/DEBIAN/conffiles.new"
+              while IFS= read -r line || [ -n "$line" ]; do
+                line="${line%$'\r'}"
+                case "$line" in
+                  ""|\#*) printf '%s\n' "$line" >> "$tmp/DEBIAN/conffiles.new"; continue ;;
+                esac
+                rel="${line#/}"
+                if [ -e "$tmp/$rel" ] || [ -L "$tmp/$rel" ]; then
+                  printf '%s\n' "$line" >> "$tmp/DEBIAN/conffiles.new"
+                fi
+              done < "$tmp/DEBIAN/conffiles"
+              mv "$tmp/DEBIAN/conffiles.new" "$tmp/DEBIAN/conffiles"
+            fi
+          fi
+          if [ -d "$tmp/data" ]; then
+            find "$tmp/data" -type d -print0 2>/dev/null | while IFS= read -r -d '' d; do
+              cur="$(stat -c '%a' "$d" 2>/dev/null || echo 755)"
+              if [ $((0$cur & 0700)) -ne 0700 ]; then
+                chmod u+rwx "$d" 2>/dev/null || true
+              fi
+            done || true
+          fi
+          mkdir -p "$(dirname "$dst")"
+          if dpkg-deb --root-owner-group -Zxz -z1 -b "$tmp" "$dst" >/dev/null 2>&1; then
+            echo "OK-XZ-FAST"; exit 0
+          fi
+          rm -f "$dst"
+          if dpkg-deb --root-owner-group -b "$tmp" "$dst" >/dev/null 2>&1; then
+            echo "OK"; exit 0
+          fi
+          rm -f "$dst"
+          if dpkg-deb --root-owner-group -Zgzip -b "$tmp" "$dst" >/dev/null 2>&1; then
+            echo "OK-GZIP"; exit 0
+          fi
+          echo "PACK-FAIL" >&2; exit 4
+          EOS
+          chmod +x /tmp/patch_one.sh
+
+          total=$(ls "$WORK/debs"/*.deb 2>/dev/null | wc -l)
+          done=0; ok=0; fail=0
+          for deb in "$WORK/debs"/*.deb; do
+            [ -f "$deb" ] || continue
+            done=$((done+1))
+            echo ">>> patching [$done/$total] $(basename "$deb")"
+            if bash /tmp/patch_one.sh "$deb" "$deb.patched"; then
+              mv "$deb.patched" "$deb"
+              ok=$((ok+1))
+            else
+              rm -f "$deb.patched"
+              fail=$((fail+1))
+            fi
+          done
+          {
+            echo "PATCHED_TOTAL=$total"
+            echo "PATCHED_OK=$ok"
+            echo "PATCHED_FAIL=$fail"
+          } > "$WORK/stats_patch.txt"
+          echo ">>> patched ok=$ok fail=$fail"
+
+      - name: Build custom dists metadata
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/build_custom.py << 'PYEOF'
+          import os, sys, subprocess, hashlib, gzip, shutil, pathlib
+
+          work = pathlib.Path(os.environ["WORK"])
+          dist = os.environ["DIST"]
+          comp = os.environ["COMP"]
+          target = os.environ["CUSTOM_TARGET"]
+
+          debs_dir = work / "debs"
+          repo_root = work / "repo"
+          shutil.rmtree(repo_root, ignore_errors=True)
+          pool_dir = repo_root / "pool" / comp
+          dists_dir = repo_root / "dists" / dist / comp / "binary-aarch64"
+          pool_dir.mkdir(parents=True, exist_ok=True)
+          dists_dir.mkdir(parents=True, exist_ok=True)
+
+          debs = sorted(debs_dir.glob("*.deb"))
+          print(f">>> building {target}: {len(debs)} deb file(s)")
+          pkg_info = {}
+          for idx, deb in enumerate(debs, 1):
+            try:
+              pkg = subprocess.check_output(["dpkg-deb", "-f", str(deb), "Package"], text=True).strip()
+              ver = subprocess.check_output(["dpkg-deb", "-f", str(deb), "Version"], text=True).strip()
+            except Exception as e:
+              print(f"    [{idx}/{len(debs)}] skip {deb.name}: {e}")
+              continue
+            if not pkg or not ver:
+              continue
+            if pkg in pkg_info:
+              old_ver, old_deb = pkg_info[pkg]
+              if subprocess.call(["dpkg", "--compare-versions", ver, "gt", old_ver]) == 0:
+                print(f"    [{idx}/{len(debs)}] {pkg}: newer {ver} replaces {old_ver}")
+                pkg_info[pkg] = (ver, deb)
+              else:
+                print(f"    [{idx}/{len(debs)}] {pkg}: keep {old_ver}, skip {ver}")
+            else:
+              pkg_info[pkg] = (ver, deb)
+              if idx % 20 == 0 or idx == len(debs):
+                print(f"    [{idx}/{len(debs)}] scanned (unique={len(pkg_info)})")
+
+          print(f">>> unique packages: {len(pkg_info)}")
+          stanzas = []
+          for pkg in sorted(pkg_info):
+            ver, deb = pkg_info[pkg]
+            first = pkg[0].lower()
+            pool_rel = f"pool/{comp}/{first}/{pkg}/{deb.name}"
+            pool_path = pool_dir / first / pkg / deb.name
+            pool_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(deb, pool_path)
+
+            ctl = subprocess.check_output(["dpkg-deb", "-f", str(deb)], text=True)
+            ctl_lines = [l for l in ctl.splitlines() if l.strip()]
+            ctl_lines = [l for l in ctl_lines if not l.startswith(("Filename:","Size:","MD5sum:","SHA1:","SHA256:"))]
+            data = deb.read_bytes()
+            ctl_lines += [
+              f"Filename: {pool_rel}",
+              f"Size: {len(data)}",
+              f"MD5sum: {hashlib.md5(data).hexdigest()}",
+              f"SHA1: {hashlib.sha1(data).hexdigest()}",
+              f"SHA256: {hashlib.sha256(data).hexdigest()}",
+            ]
+            stanzas.append("\n".join(ctl_lines))
+            print(f"    staged {pkg} {ver}")
+
+          text = "\n\n".join(stanzas) + "\n"
+          (dists_dir / "Packages").write_text(text)
+          gz = gzip.compress(text.encode("utf-8"), 9)
+          (dists_dir / "Packages.gz").write_bytes(gz)
+          print(f">>> Packages written: {len(stanzas)} stanzas, Packages.gz={len(gz)} bytes")
+
+          conf = work / "apt.conf"
+          conf.write_text(
+            'APT::FTPArchive::Release::Origin "xodos";\n'
+            'APT::FTPArchive::Release::Label "xodos custom";\n'
+            f'APT::FTPArchive::Release::Suite "{dist}";\n'
+            f'APT::FTPArchive::Release::Codename "{dist}";\n'
+            'APT::FTPArchive::Release::Architectures "aarch64";\n'
+            f'APT::FTPArchive::Release::Components "{comp}";\n'
+            'APT::FTPArchive::Release::Description "xodos custom packages";\n'
+          )
+          dist_path = repo_root / "dists" / dist
+          rel_path = dist_path / "Release"
+          with open(rel_path, "w") as f:
+            subprocess.run(["apt-ftparchive", "-c", str(conf), "release", str(dist_path)], stdout=f, check=True)
+          shutil.copy(rel_path, dist_path / "InRelease")
+          print(">>> Release + InRelease written")
+
+          (work / "affected_dists.tsv").write_text(f"{target}\t{dist}\t{comp}\n")
+          with open(work / "verify_debs.tsv", "w") as f:
+            for pkg in sorted(pkg_info):
+              ver, deb = pkg_info[pkg]
+              first = pkg[0].lower()
+              pool_rel = f"pool/{comp}/{first}/{pkg}/{deb.name}"
+              f.write(f"{target}\t{target}/{pool_rel}\n")
+
+          with open(work / "stats_build.txt", "w") as f:
+            f.write(f"UNIQUE_PACKAGES={len(stanzas)}\n")
+            f.write(f"POOL_DEBS={sum(1 for _ in (repo_root/'pool').rglob('*.deb'))}\n")
+          PYEOF
+          python3 /tmp/build_custom.py
+
+      - name: Upload custom target to Hugging Face
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/upload_custom.py << 'PYEOF'
+          import os, sys, time, pathlib
+          from huggingface_hub import HfApi, CommitOperationAdd
+
+          work = pathlib.Path(os.environ["WORK"])
+          repo = os.environ["HF_REPO"]
+          token = os.environ["HF_TOKEN"]
+          target = os.environ["CUSTOM_TARGET"]
+          wipe = os.environ["WIPE_CUSTOM"].lower() == "true"
+
+          api = HfApi()
+          os.environ["HF_TOKEN"] = token
+          print(f">>> ensuring dataset repo exists: {repo}")
+          api.create_repo(repo_id=repo, repo_type="dataset", exist_ok=True, token=token)
+
+          if wipe:
+            print(f">>> checking existing {target}/** on HF ...")
+            existing = api.list_repo_files(repo_id=repo, repo_type="dataset", token=token)
+            target_files = [f for f in existing if f.startswith(f"{target}/")]
+            if target_files:
+              print(f">>> wiping {len(target_files)} file(s) under {target}/")
+              for attempt in range(1, 4):
+                try:
+                  api.delete_files(
+                    repo_id=repo, repo_type="dataset",
+                    delete_patterns=[f"{target}/**"], token=token,
+                    commit_message=f"Wipe {target}/ before rebuild"
+                  )
+                  break
+                except Exception as e:
+                  print(f"    wipe retry {attempt}/3: {e}")
+                  time.sleep(attempt * 10)
+              else:
+                raise SystemExit(f"::error::failed wiping {target}")
+            else:
+              print(f">>> {target}/ has no existing files")
+
+          repo_root = work / "repo"
+          files = sorted([f for f in repo_root.rglob("*") if f.is_file()])
+          total = len(files)
+          print(f">>> uploading {total} file(s) to {target}/")
+          ops = []
+          uploaded = 0
+          commits = 0
+
+          def commit_with_retry(batch, msg):
+            nonlocal commits
+            for attempt in range(1, 6):
+              try:
+                api.create_commit(
+                  repo_id=repo, repo_type="dataset", token=token,
+                  commit_message=msg, operations=batch
+                )
+                commits += 1
+                return
+              except Exception as e:
+                wait = attempt * 20
+                print(f"    commit failed ({attempt}/5): {e}; retry in {wait}s")
+                time.sleep(wait)
+            raise SystemExit(f"::error::commit failed: {msg}")
+
+          for idx, f in enumerate(files, 1):
+            rel = f.relative_to(repo_root)
+            hf_path = f"{target}/{rel}"
+            ops.append(CommitOperationAdd(path_in_repo=hf_path, path_or_fileobj=str(f)))
+            if len(ops) >= 80 or idx == total:
+              commit_with_retry(ops, f"Build {target} batch ({idx}/{total})")
+              uploaded += len(ops)
+              print(f">>> [{uploaded}/{total}] uploaded (commits={commits})")
+              ops = []
+
+          with open(work / "stats_upload.txt", "w") as f:
+            f.write("MODE=CUSTOM_REBUILD\n")
+            f.write(f"FILES_UPLOADED={uploaded}\n")
+            f.write(f"COMMITS={commits}\n")
+            f.write(f"WIPE_CUSTOM={wipe}\n")
+          print(f">>> done: uploaded={uploaded} commits={commits}")
+          PYEOF
+          python3 /tmp/upload_custom.py
+
+      - name: Verify uploaded URLs
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/verify_custom.py << 'PYEOF'
+          import os, sys, time, subprocess, concurrent.futures
+          work = os.environ["WORK"]
+          repo = os.environ["HF_REPO"]
+          token = os.environ.get("HF_TOKEN", "")
+
+          def check(path):
+            url = f"https://huggingface.co/datasets/{repo}/resolve/main/{path}?t={int(time.time())}"
+            cmd = ["curl","-sL","-r","0-0","--connect-timeout","20","--max-time","60",
+                   "-o","/dev/null","-w","%{http_code}"]
+            if token:
+              cmd += ["-H", f"Authorization: Bearer {token}"]
+            cmd.append(url)
+            rc = subprocess.run(cmd, capture_output=True, text=True)
+            return rc.stdout.strip() or "ERR"
+
+          paths = []
+          if os.path.exists(work + "/affected_dists.tsv"):
+            for line in open(work + "/affected_dists.tsv"):
+              if not line.strip():
+                continue
+              target, dist, comps = line.rstrip("\n").split("\t")
+              paths += [f"{target}/dists/{dist}/Release", f"{target}/dists/{dist}/InRelease"]
+              for c in [x for x in comps.split(",") if x]:
+                paths.append(f"{target}/dists/{dist}/{c}/binary-aarch64/Packages.gz")
+          if os.path.exists(work + "/verify_debs.tsv"):
+            for line in open(work + "/verify_debs.tsv"):
+              if not line.strip():
+                continue
+              _, full = line.rstrip("\n").split("\t")
+              paths.append(full)
+
+          if not paths:
+            print(">>> nothing to verify")
+            sys.exit(0)
+
+          print(f">>> Verifying {len(paths)} URL(s) ...")
+          fail = 0; done = 0; failures = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(check, p): p for p in paths}
+            for fut in concurrent.futures.as_completed(futs):
+              p = futs[fut]
+              code = fut.result()
+              done += 1
+              if code not in ("200", "206"):
+                fail += 1
+                failures.append((p, code))
+              if done % 20 == 0 or done == len(paths):
+                print(f">>> [{done}/{len(paths)}] verified ok={done-fail} fail={fail}")
+
+          if failures:
+            print(">>> first 30 failures:")
+            for p, code in failures[:30]:
+              print(f"  {code}  {p}")
+          print(f">>> verify: {len(paths)-fail}/{len(paths)} OK, fail={fail}")
+          if fail:
+            sys.exit(1)
+          PYEOF
+          python3 /tmp/verify_custom.py
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Build Custom APT Repo"
+            echo ""
+            echo "| Setting | Value |"
+            echo "|---|---|"
+            echo "| **HF repo** | \`$HF_REPO\` |"
+            echo "| **Custom target** | \`$CUSTOM_TARGET\` |"
+            echo "| **Source release** | \`$SRC_REPO@$RELEASE_TAG\` |"
+            echo "| **Dist / Comp** | \`$DIST\` / \`$COMP\` |"
+            echo "| **Patch prefix** | \`$PATCH_PREFIX\` |"
+            echo "| **Wipe custom** | \`$WIPE_CUSTOM\` |"
+            echo "| **Dry run** | \`$DRY_RUN\` |"
+            echo ""
+            for f in stats_plan.txt stats_download.txt stats_patch.txt stats_build.txt stats_upload.txt; do
+              if [ -s "$WORK/$f" ]; then
+                echo "### $f"
+                echo '```'
+                cat "$WORK/$f"
+                echo '```'
+              fi
+            done
+            echo ""
+            echo "### sources.list line for custom packages"
+            echo '```'
+            echo "deb [trusted=yes] https://huggingface.co/datasets/${HF_REPO}/resolve/main/${CUSTOM_TARGET} ${DIST} ${COMP}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

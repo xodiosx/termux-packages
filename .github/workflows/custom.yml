@@ -338,12 +338,16 @@ jobs:
           set -uo pipefail
           src="$1"; dst="$2"
           tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
+          errfile="$(mktemp)"
+          trap 'rm -rf "$tmp" "$errfile"' EXIT
           magic="$(head -c 8 "$src" 2>/dev/null | tr -d '\n' || true)"
-          [ "$magic" != "!<arch>" ] && { echo "NOT-A-DEB" >&2; exit 2; }
-          if ! dpkg-deb -R "$src" "$tmp" 2>"$tmp/dpkg.err"; then
-            echo "EXTRACT-FAIL" >&2; cat "$tmp/dpkg.err" >&2; exit 3
+          if [ "$magic" != "!<arch>" ]; then
+            echo "NOT-A-DEB" >&2; exit 2
           fi
+          if ! dpkg-deb -R "$src" "$tmp" 2>"$errfile"; then
+            echo "EXTRACT-FAIL" >&2; cat "$errfile" >&2; exit 3
+          fi
+          rm -f "$tmp/dpkg.err" "$tmp/dpkg-err" "$tmp/err" 2>/dev/null || true
           python3 /tmp/patch_dir.py "$tmp"
           if [ -d "$tmp/DEBIAN" ]; then
             for s in preinst postinst prerm postrm config; do
@@ -378,6 +382,10 @@ jobs:
           mkdir -p "$(dirname "$dst")"
           if dpkg-deb --root-owner-group -Zxz -z1 -b "$tmp" "$dst" >/dev/null 2>&1; then
             echo "OK-XZ-FAST"; exit 0
+          fi
+          rm -f "$dst"
+          if dpkg-deb --root-owner-group -Zxz -b "$tmp" "$dst" >/dev/null 2>&1; then
+            echo "OK-XZ"; exit 0
           fi
           rm -f "$dst"
           if dpkg-deb --root-owner-group -b "$tmp" "$dst" >/dev/null 2>&1; then
@@ -470,6 +478,11 @@ jobs:
           def repack(tmp: pathlib.Path, pkg: str, ver: str, arch: str):
             out = debs_dir / f"{pkg}_{ver}_{arch}.deb"
             tmp_out = out.with_suffix(".deb.new")
+            # Clean stray files before repack
+            for stray in ("dpkg.err", "dpkg-err", "err"):
+              sf = tmp / stray
+              if sf.exists():
+                sf.unlink()
             cmd = ["dpkg-deb", "--root-owner-group", "-Zxz", "-z1", "-b", str(tmp), str(tmp_out)]
             if subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
               subprocess.run(["dpkg-deb", "--root-owner-group", "-b", str(tmp), str(tmp_out)], check=True)
@@ -493,6 +506,11 @@ jobs:
             shutil.rmtree(tmp, ignore_errors=True)
             tmp.mkdir(parents=True, exist_ok=True)
             subprocess.run(["dpkg-deb", "-R", str(deb), str(tmp)], check=True)
+            # ensure no stray err files from prior patch
+            for stray in ("dpkg.err", "dpkg-err", "err"):
+              sf = tmp / stray
+              if sf.exists():
+                sf.unlink()
 
             usr = find_usr(tmp)
             if not usr:

@@ -347,7 +347,8 @@ jobs:
           if ! dpkg-deb -R "$src" "$tmp" 2>"$errfile"; then
             echo "EXTRACT-FAIL" >&2; cat "$errfile" >&2; exit 3
           fi
-          rm -f "$tmp/dpkg.err" "$tmp/dpkg-err" "$tmp/err" 2>/dev/null || true
+          # GUARANTEE: only DEBIAN and data remain at top level
+          find "$tmp" -mindepth 1 -maxdepth 1 ! -name DEBIAN ! -name data -exec rm -rf {} + 2>/dev/null || true
           python3 /tmp/patch_dir.py "$tmp"
           if [ -d "$tmp/DEBIAN" ]; then
             for s in preinst postinst prerm postrm config; do
@@ -381,21 +382,24 @@ jobs:
           fi
           mkdir -p "$(dirname "$dst")"
           if dpkg-deb --root-owner-group -Zxz -z1 -b "$tmp" "$dst" >/dev/null 2>&1; then
-            echo "OK-XZ-FAST"; exit 0
+            :
+          elif dpkg-deb --root-owner-group -Zxz -b "$tmp" "$dst" >/dev/null 2>&1; then
+            :
+          elif dpkg-deb --root-owner-group -b "$tmp" "$dst" >/dev/null 2>&1; then
+            :
+          elif dpkg-deb --root-owner-group -Zgzip -b "$tmp" "$dst" >/dev/null 2>&1; then
+            :
+          else
+            echo "PACK-FAIL" >&2; exit 4
           fi
-          rm -f "$dst"
-          if dpkg-deb --root-owner-group -Zxz -b "$tmp" "$dst" >/dev/null 2>&1; then
-            echo "OK-XZ"; exit 0
+          if dpkg-deb -c "$dst" 2>/dev/null | grep -qE ' \./[^/]+$'; then
+            echo "STRAY-TOP-LEVEL-FILE" >&2
+            dpkg-deb -c "$dst" | grep -E ' \./[^/]+$' >&2
+            rm -f "$dst"
+            exit 5
           fi
-          rm -f "$dst"
-          if dpkg-deb --root-owner-group -b "$tmp" "$dst" >/dev/null 2>&1; then
-            echo "OK"; exit 0
-          fi
-          rm -f "$dst"
-          if dpkg-deb --root-owner-group -Zgzip -b "$tmp" "$dst" >/dev/null 2>&1; then
-            echo "OK-GZIP"; exit 0
-          fi
-          echo "PACK-FAIL" >&2; exit 4
+          echo "OK-CLEAN"
+          exit 0
           EOS
           chmod +x /tmp/patch_one.sh
 
@@ -437,6 +441,15 @@ jobs:
           login_wrapper = work / "login_wrapper"
           debs_dir = work / "debs"
 
+          def clean_top_level(tmp: pathlib.Path):
+            for entry in list(tmp.iterdir()):
+              if entry.name not in ("DEBIAN", "data"):
+                if entry.is_dir() and not entry.is_symlink():
+                  shutil.rmtree(entry, ignore_errors=True)
+                else:
+                  try: entry.unlink()
+                  except Exception: pass
+
           def find_usr(tmp: pathlib.Path):
             candidates = [
               tmp / "data/data/app.xodos2/files/usr",
@@ -476,16 +489,20 @@ jobs:
             return new_ver
 
           def repack(tmp: pathlib.Path, pkg: str, ver: str, arch: str):
+            clean_top_level(tmp)
             out = debs_dir / f"{pkg}_{ver}_{arch}.deb"
             tmp_out = out.with_suffix(".deb.new")
-            # Clean stray files before repack
-            for stray in ("dpkg.err", "dpkg-err", "err"):
-              sf = tmp / stray
-              if sf.exists():
-                sf.unlink()
             cmd = ["dpkg-deb", "--root-owner-group", "-Zxz", "-z1", "-b", str(tmp), str(tmp_out)]
             if subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
               subprocess.run(["dpkg-deb", "--root-owner-group", "-b", str(tmp), str(tmp_out)], check=True)
+            # Validate no stray top-level file
+            cp = subprocess.run(["dpkg-deb", "-c", str(tmp_out)], capture_output=True, text=True)
+            if cp.returncode != 0:
+              raise RuntimeError(f"repacked deb invalid: {pkg}")
+            for line in cp.stdout.splitlines():
+              parts = line.split()
+              if parts and parts[-1].startswith("./") and parts[-1].count("/") == 1 and not parts[-1].endswith("/"):
+                raise RuntimeError(f"stray top-level file in repacked deb {pkg}: {parts[-1]}")
             os.replace(tmp_out, out)
             return out
 
@@ -506,11 +523,7 @@ jobs:
             shutil.rmtree(tmp, ignore_errors=True)
             tmp.mkdir(parents=True, exist_ok=True)
             subprocess.run(["dpkg-deb", "-R", str(deb), str(tmp)], check=True)
-            # ensure no stray err files from prior patch
-            for stray in ("dpkg.err", "dpkg-err", "err"):
-              sf = tmp / stray
-              if sf.exists():
-                sf.unlink()
+            clean_top_level(tmp)
 
             usr = find_usr(tmp)
             if not usr:
@@ -619,6 +632,17 @@ jobs:
 
           debs = sorted(debs_dir.glob("*.deb"))
           print(f">>> building {target}: {len(debs)} deb file(s)")
+
+          # Pre-upload validation: reject any deb with stray top-level files
+          for deb in debs:
+            cp = subprocess.run(["dpkg-deb", "-c", str(deb)], capture_output=True, text=True)
+            if cp.returncode != 0:
+              raise SystemExit(f"::error::invalid deb archive: {deb.name}")
+            for line in cp.stdout.splitlines():
+              parts = line.split()
+              if parts and parts[-1].startswith("./") and parts[-1].count("/") == 1 and not parts[-1].endswith("/"):
+                raise SystemExit(f"::error::stray top-level file {parts[-1]} in {deb.name} — refusing to upload")
+
           pkg_info = {}
           for idx, deb in enumerate(debs, 1):
             try:

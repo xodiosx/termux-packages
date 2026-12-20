@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub release tag with custom assets (.deb + optional 'pkg' wrapper)"
+        description: "GitHub release tag with custom assets (.deb + optional 'pkg' and 'login' wrappers)"
         required: true
       source_repo:
         description: "GitHub repo hosting the release (owner/name)"
@@ -106,17 +106,20 @@ jobs:
           total_debs=$(wc -l < "$WORK/deb-assets.txt")
           echo ">>> release .deb assets: $total_debs"
 
-          # detect pkg wrapper script asset (non-deb)
-          PKG_ASSET="$(grep -vE '\.deb$' "$WORK/all-assets.txt" | grep -E '^(pkg|pkg\.sh|pkg-wrapper.*|pkg_wrapper.*)$' | head -1 || true)"
-          if [ -z "$PKG_ASSET" ]; then
-            PKG_ASSET="$(grep -vE '\.deb$' "$WORK/all-assets.txt" | grep -iE '(^|/)(pkg|pkg-wrapper)(\.sh)?$' | head -1 || true)"
-          fi
-          echo ">>> pkg wrapper asset: ${PKG_ASSET:-<none found>}"
-          echo "$PKG_ASSET" > "$WORK/pkg-asset.txt"
+          non_debs="$WORK/non-deb-assets.txt"
+          grep -vE '\.deb$' "$WORK/all-assets.txt" > "$non_debs" || true
+
+          PKG_ASSET="$(grep -iE '^pkg(-?(script|wrapper))?(\.sh)?$' "$non_debs" | head -1 || true)"
+          LOGIN_ASSET="$(grep -iE '^login(-?(script|wrapper))?(\.sh)?$' "$non_debs" | head -1 || true)"
+          echo ">>> pkg wrapper asset:   ${PKG_ASSET:-<none found>}"
+          echo ">>> login wrapper asset: ${LOGIN_ASSET:-<none found>}"
+          echo "${PKG_ASSET:-}" > "$WORK/pkg-asset.txt"
+          echo "${LOGIN_ASSET:-}" > "$WORK/login-asset.txt"
 
           {
             echo "RELEASE_DEB_TOTAL=$total_debs"
             echo "PKG_WRAPPER_ASSET=${PKG_ASSET:-none}"
+            echo "LOGIN_WRAPPER_ASSET=${LOGIN_ASSET:-none}"
             echo "DRY_RUN=$DRY_RUN"
           } > "$WORK/stats_plan.txt"
 
@@ -146,12 +149,12 @@ jobs:
           mv "$tmpdir"/*.deb "$WORK/debs/"
           rm -rf "$tmpdir"
 
+          rm -f "$WORK/pkg_wrapper" "$WORK/login_wrapper"
+
           PKG_ASSET="$(cat "$WORK/pkg-asset.txt" || true)"
-          rm -f "$WORK/pkg_wrapper"
-          if [ -n "${PKG_ASSET:-}" ] && [ "$PKG_ASSET" != "none" ]; then
+          if [ -n "${PKG_ASSET:-}" ]; then
             echo ">>> downloading pkg wrapper asset: $PKG_ASSET"
             if gh release download "$RELEASE_TAG" --repo "$SRC_REPO" --pattern "$PKG_ASSET" --dir "$WORK" 2>/dev/null; then
-              # rename to canonical path
               if [ -f "$WORK/$PKG_ASSET" ]; then
                 mv "$WORK/$PKG_ASSET" "$WORK/pkg_wrapper"
                 chmod 0755 "$WORK/pkg_wrapper"
@@ -164,11 +167,28 @@ jobs:
             echo "::warning::no pkg wrapper asset found in release (will keep pkg inside termux-tools)"
           fi
 
+          LOGIN_ASSET="$(cat "$WORK/login-asset.txt" || true)"
+          if [ -n "${LOGIN_ASSET:-}" ]; then
+            echo ">>> downloading login wrapper asset: $LOGIN_ASSET"
+            if gh release download "$RELEASE_TAG" --repo "$SRC_REPO" --pattern "$LOGIN_ASSET" --dir "$WORK" 2>/dev/null; then
+              if [ -f "$WORK/$LOGIN_ASSET" ]; then
+                mv "$WORK/$LOGIN_ASSET" "$WORK/login_wrapper"
+                chmod 0755 "$WORK/login_wrapper"
+                echo ">>> login wrapper saved: $WORK/login_wrapper"
+              fi
+            else
+              echo "::warning::failed to download login wrapper asset $LOGIN_ASSET"
+            fi
+          else
+            echo "::warning::no login wrapper asset found in release (will keep login inside termux-tools)"
+          fi
+
           echo ">>> files in $WORK/debs:"
           ls -1 "$WORK/debs" | sed 's/^/    /'
           {
             echo "DOWNLOADED_TOTAL=$n"
             echo "PKG_WRAPPER_PRESENT=$([ -s "$WORK/pkg_wrapper" ] && echo yes || echo no)"
+            echo "LOGIN_WRAPPER_PRESENT=$([ -s "$WORK/login_wrapper" ] && echo yes || echo no)"
           } > "$WORK/stats_download.txt"
 
       - name: Ensure termux-tools and apt debs exist
@@ -232,9 +252,7 @@ jobs:
           if not need:
             sys.exit(0)
 
-          # try HF xodos-main first (already app.xodos2 patched)
           hf_ok = False
-          official_stanzas = {}
           try:
             hf_gz_url = f"https://huggingface.co/datasets/{repo}/resolve/main/xodos-main/dists/stable/main/binary-aarch64/Packages.gz"
             gz = fetch_bytes(hf_gz_url, auth=True)
@@ -244,7 +262,6 @@ jobs:
             print(f">>> WARN cannot fetch HF xodos-main Packages.gz: {e}")
             hf_stanzas = {}
 
-          # official fallback (needs prefix patch later)
           need_official = []
           for pkg in need:
             if hf_ok and pkg in hf_stanzas:
@@ -409,6 +426,7 @@ jobs:
           target = os.environ["CUSTOM_TARGET"]
           suffix = os.environ.get("BUMP_SUFFIX", "+xodos2")
           pkg_wrapper = work / "pkg_wrapper"
+          login_wrapper = work / "login_wrapper"
           debs_dir = work / "debs"
 
           def find_usr(tmp: pathlib.Path):
@@ -419,7 +437,6 @@ jobs:
             for c in candidates:
               if c.is_dir():
                 return c
-            # fallback glob data/data/*/files/usr
             dd = tmp / "data/data"
             if dd.is_dir():
               for p in dd.glob("*/files/usr"):
@@ -459,6 +476,17 @@ jobs:
             os.replace(tmp_out, out)
             return out
 
+          def replace_bin(binp: pathlib.Path, name: str, src: pathlib.Path, tmp: pathlib.Path):
+            dst = binp / name
+            if src.exists() and src.stat().st_size > 0:
+              if dst.exists() or dst.is_symlink():
+                dst.unlink()
+              shutil.copy2(src, dst)
+              dst.chmod(0o755)
+              print(f"    replaced {dst.relative_to(tmp)} from {src.name}")
+            else:
+              print(f"    WARN: no {name}_wrapper asset; kept existing usr/bin/{name}")
+
           def process_deb(deb: pathlib.Path, pkg: str):
             print(f">>> processing {pkg}: {deb.name}")
             tmp = pathlib.Path(os.environ["WORK"]) / f"mod-{pkg}-{os.getpid()}"
@@ -485,15 +513,10 @@ jobs:
                 f'MAIN="https://huggingface.co/datasets/{repo}/resolve/main/xodos-main"\n'
               )
               print(f"    wrote {default.relative_to(tmp)}")
-              if pkg_wrapper.exists() and pkg_wrapper.stat().st_size > 0:
-                binp = usr / "bin"
-                binp.mkdir(parents=True, exist_ok=True)
-                dst = binp / "pkg"
-                shutil.copy2(pkg_wrapper, dst)
-                dst.chmod(0o755)
-                print(f"    replaced {dst.relative_to(tmp)} from pkg_wrapper")
-              else:
-                print("    WARN: no pkg_wrapper asset; kept existing usr/bin/pkg")
+              binp = usr / "bin"
+              binp.mkdir(parents=True, exist_ok=True)
+              replace_bin(binp, "pkg", pkg_wrapper, tmp)
+              replace_bin(binp, "login", login_wrapper, tmp)
 
             if pkg == "apt":
               apt_dir = usr / "etc/apt"
@@ -516,7 +539,6 @@ jobs:
                   else: p.unlink()
                 print(f"    cleared {d.relative_to(tmp)}")
 
-            # restore DEBIAN perms
             dd = tmp / "DEBIAN"
             if dd.is_dir():
               for s in ("preinst","postinst","prerm","postrm","config"):
@@ -533,7 +555,6 @@ jobs:
             print(f"    -> {new_out.name} (version {new_ver})")
             return new_out
 
-          # scan and modify termux-tools + apt
           found = {}
           for deb in sorted(debs_dir.glob("*.deb")):
             try:
@@ -546,7 +567,6 @@ jobs:
           for pkg in ("termux-tools", "apt"):
             if pkg not in found or not found[pkg]:
               raise SystemExit(f"::error::missing {pkg} deb after ensure step")
-            # pick newest version if multiple
             debs = found[pkg]
             debs.sort(key=lambda d: subprocess.check_output(["dpkg-deb","-f",str(d),"Version"], text=True).strip())
             chosen = debs[-1]

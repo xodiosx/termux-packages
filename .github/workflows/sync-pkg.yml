@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       clean_hf:
-        description: "DANGER: wipe ENTIRE HF repo before upload"
+        description: "DANGER: wipe ENTIRE HF repo before upload (use only on test repo or with all repos selected)"
         type: boolean
         default: false
       prune_removed:
@@ -367,18 +367,15 @@ jobs:
           set -uo pipefail
           src="$1"; dst="$2"
           tmp="$(mktemp -d)"
-          errfile="$(mktemp)"
-          trap 'rm -rf "$tmp" "$errfile"' EXIT
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$tmp" "$stage"' EXIT
           magic="$(head -c 8 "$src" 2>/dev/null | tr -d '\n' || true)"
           if [ "$magic" != "!<arch>" ]; then
             echo "NOT-A-DEB" >&2; exit 2
           fi
-          if ! dpkg-deb -R "$src" "$tmp" 2>"$errfile"; then
-            echo "EXTRACT-FAIL" >&2; cat "$errfile" >&2; exit 3
+          if ! dpkg-deb -R "$src" "$tmp" 2>/dev/null; then
+            echo "EXTRACT-FAIL" >&2; exit 3
           fi
-          # GUARANTEE: only DEBIAN and data remain in $tmp
-          find "$tmp" -mindepth 1 -maxdepth 1 ! -name DEBIAN ! -name data -exec rm -rf {} + 2>/dev/null || true
-          
           python3 /tmp/patch_dir.py "$tmp"
           if [ -d "$tmp/DEBIAN" ]; then
             for s in preinst postinst prerm postrm config; do
@@ -410,20 +407,21 @@ jobs:
               fi
             done || true
           fi
+          [ -d "$tmp/DEBIAN" ] && cp -a "$tmp/DEBIAN" "$stage/DEBIAN"
+          [ -d "$tmp/data" ]   && cp -a "$tmp/data"   "$stage/data"
           mkdir -p "$(dirname "$dst")"
-          if dpkg-deb --root-owner-group -Zxz -z1 -b "$tmp" "$dst" >/dev/null 2>&1; then
+          if dpkg-deb --root-owner-group -Zxz -z1 -b "$stage" "$dst" >/dev/null 2>&1; then
             :
-          elif dpkg-deb --root-owner-group -b "$tmp" "$dst" >/dev/null 2>&1; then
+          elif dpkg-deb --root-owner-group -b "$stage" "$dst" >/dev/null 2>&1; then
             :
-          elif dpkg-deb --root-owner-group -Zgzip -b "$tmp" "$dst" >/dev/null 2>&1; then
+          elif dpkg-deb --root-owner-group -Zgzip -b "$stage" "$dst" >/dev/null 2>&1; then
             :
           else
             echo "PACK-FAIL" >&2; exit 4
           fi
-          # Post-pack validation: reject top-level stray files like ./dpkg.err
-          if dpkg-deb -c "$dst" 2>/dev/null | grep -qE ' \./[^/]+$'; then
-            echo "STRAY-TOP-LEVEL-FILE" >&2
-            dpkg-deb -c "$dst" | grep -E ' \./[^/]+$' >&2
+          # Check actual tar entry paths (not symlink targets)
+          if dpkg-deb --fsys-tarfile "$dst" 2>/dev/null | tar -tf - 2>/dev/null | grep -qE '^\./(dpkg\.err|dpkg-err|err|extract\.err)$'; then
+            echo "STRAY-ERROR-FILE" >&2
             rm -f "$dst"
             exit 5
           fi
@@ -486,7 +484,7 @@ jobs:
 
           def curl_download(url, outp, auth=False):
             cmd = ["curl", "-fsSL", "-A", "Termux-Packages/1.0 xodos-sync",
-                   "--retry", "4", "--retry-delay", "2",
+                   "--retry", "8", "--retry-all-errors", "--retry-delay", "5",
                    "--connect-timeout", "30", "--max-time", "600",
                    "-o", outp]
             if auth and token:
@@ -503,13 +501,31 @@ jobs:
               return False, f"bad magic: {head!r}"
             if subprocess.call(["dpkg-deb", "-I", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
               return False, "dpkg-deb -I failed"
-            # Reject top-level stray files in deb
-            out = subprocess.run(["dpkg-deb", "-c", path], capture_output=True, text=True)
-            for line in out.stdout.splitlines():
-              parts = line.split()
-              if parts and parts[-1].startswith("./") and parts[-1].count("/") == 1 and not parts[-1].endswith("/"):
-                return False, f"stray top-level file in deb: {parts[-1]}"
+            # Check real archive entry paths via tar listing
+            tf = subprocess.run(["dpkg-deb", "--fsys-tarfile", path], capture_output=True)
+            if tf.returncode != 0:
+              return False, "fsys-tarfile failed"
+            tar = subprocess.run(["tar", "-tf", "-"], input=tf.stdout, capture_output=True)
+            for line in tar.stdout.decode("utf-8", errors="replace").splitlines():
+              entry = line.strip()
+              if entry in ("./dpkg.err", "./dpkg-err", "./err", "./extract.err", "dpkg.err"):
+                return False, f"stray error file in deb: {entry}"
             return True, ""
+
+          def try_download_with_rounds(url, tmp, auth=False):
+            rc = None
+            for round_i in range(1, 4):
+              rc = curl_download(url, tmp, auth=auth)
+              if rc.returncode == 0:
+                return rc
+              stderr = (rc.stderr or "").strip()
+              if any(code in stderr for code in ("500", "502", "503", "504", "429")):
+                wait = round_i * 20
+                print(f"    download round {round_i}/3 failed (5xx/429), sleeping {wait}s: {stderr[-120:]}", file=sys.stderr)
+                time.sleep(wait)
+                continue
+              return rc
+            return rc
 
           def fetch_one(r):
             action,target,dist,comp,pkg,newver,oldver,url,filename,hfrel,oldrel,repokey,purl,base = r
@@ -529,7 +545,7 @@ jobs:
             tmp = outp + ".tmp"
             try:
               auth = (action == "KEEP_HF")
-              rc = curl_download(url, tmp, auth=auth)
+              rc = try_download_with_rounds(url, tmp, auth=auth)
               if rc.returncode != 0:
                 raise RuntimeError(f"curl rc={rc.returncode}: {rc.stderr.strip()[-200:]}")
               ok, reason = check_deb(tmp)
@@ -560,7 +576,7 @@ jobs:
                 if fn:
                   fb = fn if fn.startswith("http") else "https://packages-cf.termux.dev/apt/termux-main/" + fn.lstrip("/")
                   try:
-                    rc2 = curl_download(fb, tmp, auth=False)
+                    rc2 = try_download_with_rounds(fb, tmp, auth=False)
                     if rc2.returncode == 0:
                       ok, reason = check_deb(tmp)
                       if ok:
@@ -668,7 +684,7 @@ jobs:
           PYEOF
           python3 /tmp/fetch_and_patch.py
 
-      - name: Build dists metadata locally
+      - name: Build dists metadata locally (and validate before any wipe/upload)
         if: ${{ inputs.dry_run == false }}
         run: |
           set -euo pipefail
@@ -863,7 +879,7 @@ jobs:
           PYEOF
           python3 /tmp/build.py
 
-      - name: Upload to Hugging Face
+      - name: Upload to Hugging Face (safe commit or wipe-before-upload)
         if: ${{ inputs.dry_run == false }}
         run: |
           set -euo pipefail

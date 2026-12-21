@@ -23,7 +23,7 @@ on:
         required: true
         default: "main"
       patch_prefix:
-        description: "Patch com.termux -> app.xodos2 in downloaded .debs"
+        description: "Patch com.termux -> app.xodos2 (ASCII + UTF-16LE/BE + symlinks) in downloaded .debs"
         type: boolean
         default: false
       wipe_custom:
@@ -64,6 +64,7 @@ jobs:
       BUMP_SUFFIX: ${{ inputs.bump_suffix }}
       WORK: ${{ github.workspace }}/work
       HF_HUB_DISABLE_TELEMETRY: "1"
+      PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Check inputs and safety
@@ -248,7 +249,7 @@ jobs:
 
           pkgs = list_pkgs()
           need = [p for p in ("termux-tools", "apt") if p not in pkgs]
-          print(f">>> existing core: termux-tools={'termux-tools' in pkgs} apt={'apt' in pkgs}; need={need}")
+          print(f">>> existing core: termux-tools={'termux-tools' in pkgs} apt={'apt' in pkgs}; need={need}", flush=True)
           if not need:
             sys.exit(0)
 
@@ -259,7 +260,7 @@ jobs:
             hf_stanzas = parse_packages(gzip.decompress(gz).decode("utf-8", errors="replace"))
             hf_ok = True
           except Exception as e:
-            print(f">>> WARN cannot fetch HF xodos-main Packages.gz: {e}")
+            print(f">>> WARN cannot fetch HF xodos-main Packages.gz: {e}", flush=True)
             hf_stanzas = {}
 
           need_official = []
@@ -269,15 +270,15 @@ jobs:
               if fn:
                 url = f"https://huggingface.co/datasets/{repo}/resolve/main/xodos-main/{fn}"
                 out = debs_dir / os.path.basename(fn)
-                print(f">>> fetching {pkg} from HF xodos-main: {fn}")
+                print(f">>> fetching {pkg} from HF xodos-main: {fn}", flush=True)
                 data = fetch_bytes(url, auth=True)
                 out.write_bytes(data)
-                print(f">>> saved {out.name} ({len(data)} bytes)")
+                print(f">>> saved {out.name} ({len(data)} bytes)", flush=True)
                 continue
             need_official.append(pkg)
 
           if need_official:
-            print(f">>> falling back to official Termux main for: {need_official}")
+            print(f">>> falling back to official Termux main for: {need_official}", flush=True)
             official_url = "https://packages-cf.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages"
             official_text = fetch_bytes(official_url).decode("utf-8", errors="replace")
             official_stanzas = parse_packages(official_text)
@@ -287,11 +288,11 @@ jobs:
               fn = official_stanzas[pkg].get("Filename", "")
               url = "https://packages-cf.termux.dev/apt/termux-main/" + fn.lstrip("/")
               out = debs_dir / os.path.basename(fn)
-              print(f">>> fetching {pkg} from official: {fn}")
+              print(f">>> fetching {pkg} from official: {fn}", flush=True)
               data = fetch_bytes(url)
               out.write_bytes(data)
-              print(f">>> saved {out.name} ({len(data)} bytes)")
-          print(">>> ensure_core done")
+              print(f">>> saved {out.name} ({len(data)} bytes)", flush=True)
+          print(">>> ensure_core done", flush=True)
           PYEOF
           python3 /tmp/ensure_core.py
           echo ">>> debs count after ensure_core: $(ls "$WORK/debs"/*.deb 2>/dev/null | wc -l)"
@@ -303,6 +304,8 @@ jobs:
           cat > /tmp/patch_dir.py << 'PYEOF'
           import os, sys
           root = sys.argv[1]
+
+          # 1. Rename directories containing com.termux -> app.xodos2 (bottom-up)
           for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
             for d in dirnames:
               if 'com.termux' in d:
@@ -312,6 +315,22 @@ jobs:
                   os.rename(old_path, new_path)
                 except Exception:
                   pass
+
+          # 2. Rewrite symlink targets containing com.termux -> app.xodos2
+          for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            for name in dirnames + filenames:
+              full = os.path.join(dirpath, name)
+              if os.path.islink(full):
+                try:
+                  target = os.readlink(full)
+                  if "com.termux" in target:
+                    new_target = target.replace("com.termux", "app.xodos2")
+                    os.unlink(full)
+                    os.symlink(new_target, full)
+                except Exception:
+                  pass
+
+          # 3. Replace com.termux -> app.xodos2 inside regular files (ASCII + UTF-16LE/BE)
           old_ascii = b"com.termux"; new_ascii = b"app.xodos2"
           old_le = "com.termux".encode("utf-16-le"); new_le = "app.xodos2".encode("utf-16-le")
           old_be = "com.termux".encode("utf-16-be"); new_be = "app.xodos2".encode("utf-16-be")
@@ -320,6 +339,8 @@ jobs:
               if filename.endswith(('.gz','.xz','.zst','.bz2','.lz4','.lzma','.zip','.jar','.png','.jpg','.jpeg','.gif','.webp','.ico')):
                 continue
               filepath = os.path.join(dirpath, filename)
+              if os.path.islink(filepath):
+                continue
               try:
                 with open(filepath, 'rb') as f: data = f.read()
               except Exception: continue
@@ -338,8 +359,9 @@ jobs:
           set -uo pipefail
           src="$1"; dst="$2"
           tmp="$(mktemp -d)"
+          stage="$(mktemp -d)"
           errfile="$(mktemp)"
-          trap 'rm -rf "$tmp" "$errfile"' EXIT
+          trap 'rm -rf "$tmp" "$stage" "$errfile"' EXIT
           magic="$(head -c 8 "$src" 2>/dev/null | tr -d '\n' || true)"
           if [ "$magic" != "!<arch>" ]; then
             echo "NOT-A-DEB" >&2; exit 2
@@ -347,8 +369,6 @@ jobs:
           if ! dpkg-deb -R "$src" "$tmp" 2>"$errfile"; then
             echo "EXTRACT-FAIL" >&2; cat "$errfile" >&2; exit 3
           fi
-          # GUARANTEE: only DEBIAN and data remain at top level
-          find "$tmp" -mindepth 1 -maxdepth 1 ! -name DEBIAN ! -name data -exec rm -rf {} + 2>/dev/null || true
           python3 /tmp/patch_dir.py "$tmp"
           if [ -d "$tmp/DEBIAN" ]; then
             for s in preinst postinst prerm postrm config; do
@@ -380,21 +400,29 @@ jobs:
               fi
             done || true
           fi
+          # Stage ONLY DEBIAN and data so no stray root files can enter
+          [ -d "$tmp/DEBIAN" ] && cp -a "$tmp/DEBIAN" "$stage/DEBIAN"
+          [ -d "$tmp/data" ]   && cp -a "$tmp/data"   "$stage/data"
           mkdir -p "$(dirname "$dst")"
-          if dpkg-deb --root-owner-group -Zxz -z1 -b "$tmp" "$dst" >/dev/null 2>&1; then
+          if dpkg-deb --root-owner-group -Zxz -z1 -b "$stage" "$dst" >/dev/null 2>&1; then
             :
-          elif dpkg-deb --root-owner-group -Zxz -b "$tmp" "$dst" >/dev/null 2>&1; then
+          elif dpkg-deb --root-owner-group -Zxz -b "$stage" "$dst" >/dev/null 2>&1; then
             :
-          elif dpkg-deb --root-owner-group -b "$tmp" "$dst" >/dev/null 2>&1; then
+          elif dpkg-deb --root-owner-group -b "$stage" "$dst" >/dev/null 2>&1; then
             :
-          elif dpkg-deb --root-owner-group -Zgzip -b "$tmp" "$dst" >/dev/null 2>&1; then
+          elif dpkg-deb --root-owner-group -Zgzip -b "$stage" "$dst" >/dev/null 2>&1; then
             :
           else
             echo "PACK-FAIL" >&2; exit 4
           fi
-          if dpkg-deb -c "$dst" 2>/dev/null | grep -qE ' \./[^/]+$'; then
+          if ! dpkg-deb --fsys-tarfile "$dst" >/dev/null 2>&1; then
+            echo "TARFILE-FAIL" >&2
+            rm -f "$dst"
+            exit 5
+          fi
+          if dpkg-deb --fsys-tarfile "$dst" 2>/dev/null | tar -tf - 2>/dev/null \
+               | grep -qvE '^(\./)?($|data(/|$))'; then
             echo "STRAY-TOP-LEVEL-FILE" >&2
-            dpkg-deb -c "$dst" | grep -E ' \./[^/]+$' >&2
             rm -f "$dst"
             exit 5
           fi
@@ -423,6 +451,10 @@ jobs:
             echo "PATCHED_FAIL=$fail"
           } > "$WORK/stats_patch.txt"
           echo ">>> patched ok=$ok fail=$fail"
+          if [ "$fail" -gt 0 ]; then
+            echo "::error::$fail custom .deb(s) failed patching"
+            exit 1
+          fi
 
       - name: Modify termux-tools and apt for XoDos HF repos
         if: ${{ inputs.dry_run == false }}
@@ -488,21 +520,39 @@ jobs:
             ctl.write_text("\n".join(out_lines) + "\n")
             return new_ver
 
+          def validate_tar_entries(deb_path: pathlib.Path):
+            tf = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(deb_path)], capture_output=True)
+            if tf.returncode != 0:
+              raise RuntimeError(f"fsys-tarfile failed for {deb_path.name}")
+            tar = subprocess.run(["tar", "-tf", "-"], input=tf.stdout, capture_output=True)
+            for line in tar.stdout.decode("utf-8", errors="replace").splitlines():
+              raw = line.strip()
+              if not raw:
+                continue
+              norm = raw
+              while norm.startswith("./"):
+                norm = norm[2:]
+              if norm in ("", ".", "data") or norm.startswith("data/"):
+                continue
+              raise RuntimeError(f"stray root entry in repacked deb {deb_path.name}: {raw}")
+
           def repack(tmp: pathlib.Path, pkg: str, ver: str, arch: str):
             clean_top_level(tmp)
+            stage = tmp.parent / f"stage-{pkg}-{os.getpid()}"
+            shutil.rmtree(stage, ignore_errors=True)
+            stage.mkdir(parents=True, exist_ok=True)
+            if (tmp / "DEBIAN").is_dir():
+              shutil.copytree(tmp / "DEBIAN", stage / "DEBIAN", symlinks=True)
+            if (tmp / "data").is_dir():
+              shutil.copytree(tmp / "data", stage / "data", symlinks=True)
+
             out = debs_dir / f"{pkg}_{ver}_{arch}.deb"
             tmp_out = out.with_suffix(".deb.new")
-            cmd = ["dpkg-deb", "--root-owner-group", "-Zxz", "-z1", "-b", str(tmp), str(tmp_out)]
+            cmd = ["dpkg-deb", "--root-owner-group", "-Zxz", "-z1", "-b", str(stage), str(tmp_out)]
             if subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
-              subprocess.run(["dpkg-deb", "--root-owner-group", "-b", str(tmp), str(tmp_out)], check=True)
-            # Validate no stray top-level file
-            cp = subprocess.run(["dpkg-deb", "-c", str(tmp_out)], capture_output=True, text=True)
-            if cp.returncode != 0:
-              raise RuntimeError(f"repacked deb invalid: {pkg}")
-            for line in cp.stdout.splitlines():
-              parts = line.split()
-              if parts and parts[-1].startswith("./") and parts[-1].count("/") == 1 and not parts[-1].endswith("/"):
-                raise RuntimeError(f"stray top-level file in repacked deb {pkg}: {parts[-1]}")
+              subprocess.run(["dpkg-deb", "--root-owner-group", "-b", str(stage), str(tmp_out)], check=True)
+            shutil.rmtree(stage, ignore_errors=True)
+            validate_tar_entries(tmp_out)
             os.replace(tmp_out, out)
             return out
 
@@ -513,12 +563,12 @@ jobs:
                 dst.unlink()
               shutil.copy2(src, dst)
               dst.chmod(0o755)
-              print(f"    replaced {dst.relative_to(tmp)} from {src.name}")
+              print(f"    replaced {dst.relative_to(tmp)} from {src.name}", flush=True)
             else:
-              print(f"    WARN: no {name}_wrapper asset; kept existing usr/bin/{name}")
+              print(f"    WARN: no {name}_wrapper asset; kept existing usr/bin/{name}", flush=True)
 
           def process_deb(deb: pathlib.Path, pkg: str):
-            print(f">>> processing {pkg}: {deb.name}")
+            print(f">>> processing {pkg}: {deb.name}", flush=True)
             tmp = pathlib.Path(os.environ["WORK"]) / f"mod-{pkg}-{os.getpid()}"
             shutil.rmtree(tmp, ignore_errors=True)
             tmp.mkdir(parents=True, exist_ok=True)
@@ -543,7 +593,7 @@ jobs:
                 "WEIGHT=10\n"
                 f'MAIN="https://huggingface.co/datasets/{repo}/resolve/main/xodos-main"\n'
               )
-              print(f"    wrote {default.relative_to(tmp)}")
+              print(f"    wrote {default.relative_to(tmp)}", flush=True)
               binp = usr / "bin"
               binp.mkdir(parents=True, exist_ok=True)
               replace_bin(binp, "pkg", pkg_wrapper, tmp)
@@ -562,13 +612,13 @@ jobs:
                 f"deb [trusted=yes] https://huggingface.co/datasets/{repo}/resolve/main/{target} {dist} {comp}\n"
               )
               sources.write_text(content)
-              print(f"    wrote {sources.relative_to(tmp)}")
+              print(f"    wrote {sources.relative_to(tmp)}", flush=True)
               d = apt_dir / "sources.list.d"
               if d.is_dir():
                 for p in d.iterdir():
                   if p.is_dir(): shutil.rmtree(p)
                   else: p.unlink()
-                print(f"    cleared {d.relative_to(tmp)}")
+                print(f"    cleared {d.relative_to(tmp)}", flush=True)
 
             dd = tmp / "DEBIAN"
             if dd.is_dir():
@@ -583,7 +633,7 @@ jobs:
             arch = subprocess.check_output(["dpkg-deb","-f",str(deb),"Architecture"], text=True).strip() or "all"
             new_out = repack(tmp, pkg, new_ver, arch)
             shutil.rmtree(tmp, ignore_errors=True)
-            print(f"    -> {new_out.name} (version {new_ver})")
+            print(f"    -> {new_out.name} (version {new_ver})", flush=True)
             return new_out
 
           found = {}
@@ -606,7 +656,7 @@ jobs:
                 extra.unlink()
             new_out = process_deb(chosen, pkg)
             chosen.unlink()
-            print(f">>> done {pkg} -> {new_out.name}")
+            print(f">>> done {pkg} -> {new_out.name}", flush=True)
           PYEOF
           python3 /tmp/modify_core.py
 
@@ -631,17 +681,24 @@ jobs:
           dists_dir.mkdir(parents=True, exist_ok=True)
 
           debs = sorted(debs_dir.glob("*.deb"))
-          print(f">>> building {target}: {len(debs)} deb file(s)")
+          print(f">>> building {target}: {len(debs)} deb file(s)", flush=True)
 
-          # Pre-upload validation: reject any deb with stray top-level files
+          # Pre-upload validation via real tar entries (ignores symlink targets like -> ./go-down.svg)
           for deb in debs:
-            cp = subprocess.run(["dpkg-deb", "-c", str(deb)], capture_output=True, text=True)
-            if cp.returncode != 0:
+            tf = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(deb)], capture_output=True)
+            if tf.returncode != 0:
               raise SystemExit(f"::error::invalid deb archive: {deb.name}")
-            for line in cp.stdout.splitlines():
-              parts = line.split()
-              if parts and parts[-1].startswith("./") and parts[-1].count("/") == 1 and not parts[-1].endswith("/"):
-                raise SystemExit(f"::error::stray top-level file {parts[-1]} in {deb.name} — refusing to upload")
+            tar = subprocess.run(["tar", "-tf", "-"], input=tf.stdout, capture_output=True)
+            for line in tar.stdout.decode("utf-8", errors="replace").splitlines():
+              raw = line.strip()
+              if not raw:
+                continue
+              norm = raw
+              while norm.startswith("./"):
+                norm = norm[2:]
+              if norm in ("", ".", "data") or norm.startswith("data/"):
+                continue
+              raise SystemExit(f"::error::stray root entry {raw} in {deb.name} — refusing to upload")
 
           pkg_info = {}
           for idx, deb in enumerate(debs, 1):
@@ -649,23 +706,23 @@ jobs:
               pkg = subprocess.check_output(["dpkg-deb", "-f", str(deb), "Package"], text=True).strip()
               ver = subprocess.check_output(["dpkg-deb", "-f", str(deb), "Version"], text=True).strip()
             except Exception as e:
-              print(f"    [{idx}/{len(debs)}] skip {deb.name}: {e}")
+              print(f"    [{idx}/{len(debs)}] skip {deb.name}: {e}", flush=True)
               continue
             if not pkg or not ver:
               continue
             if pkg in pkg_info:
               old_ver, old_deb = pkg_info[pkg]
               if subprocess.call(["dpkg", "--compare-versions", ver, "gt", old_ver]) == 0:
-                print(f"    [{idx}/{len(debs)}] {pkg}: newer {ver} replaces {old_ver}")
+                print(f"    [{idx}/{len(debs)}] {pkg}: newer {ver} replaces {old_ver}", flush=True)
                 pkg_info[pkg] = (ver, deb)
               else:
-                print(f"    [{idx}/{len(debs)}] {pkg}: keep {old_ver}, skip {ver}")
+                print(f"    [{idx}/{len(debs)}] {pkg}: keep {old_ver}, skip {ver}", flush=True)
             else:
               pkg_info[pkg] = (ver, deb)
               if idx % 20 == 0 or idx == len(debs):
-                print(f"    [{idx}/{len(debs)}] scanned (unique={len(pkg_info)})")
+                print(f"    [{idx}/{len(debs)}] scanned (unique={len(pkg_info)})", flush=True)
 
-          print(f">>> unique packages: {len(pkg_info)}")
+          print(f">>> unique packages: {len(pkg_info)}", flush=True)
           stanzas = []
           for pkg in sorted(pkg_info):
             ver, deb = pkg_info[pkg]
@@ -687,13 +744,13 @@ jobs:
               f"SHA256: {hashlib.sha256(data).hexdigest()}",
             ]
             stanzas.append("\n".join(ctl_lines))
-            print(f"    staged {pkg} {ver}")
+            print(f"    staged {pkg} {ver}", flush=True)
 
           text = "\n\n".join(stanzas) + "\n"
           (dists_dir / "Packages").write_text(text)
           gz = gzip.compress(text.encode("utf-8"), 9)
           (dists_dir / "Packages.gz").write_bytes(gz)
-          print(f">>> Packages written: {len(stanzas)} stanzas, Packages.gz={len(gz)} bytes")
+          print(f">>> Packages written: {len(stanzas)} stanzas, Packages.gz={len(gz)} bytes", flush=True)
 
           conf = work / "apt.conf"
           conf.write_text(
@@ -710,7 +767,7 @@ jobs:
           with open(rel_path, "w") as f:
             subprocess.run(["apt-ftparchive", "-c", str(conf), "release", str(dist_path)], stdout=f, check=True)
           shutil.copy(rel_path, dist_path / "InRelease")
-          print(">>> Release + InRelease written")
+          print(">>> Release + InRelease written", flush=True)
 
           (work / "affected_dists.tsv").write_text(f"{target}\t{dist}\t{comp}\n")
           with open(work / "verify_debs.tsv", "w") as f:
@@ -742,15 +799,15 @@ jobs:
 
           api = HfApi()
           os.environ["HF_TOKEN"] = token
-          print(f">>> ensuring dataset repo exists: {repo}")
+          print(f">>> ensuring dataset repo exists: {repo}", flush=True)
           api.create_repo(repo_id=repo, repo_type="dataset", exist_ok=True, token=token)
 
           if wipe:
-            print(f">>> checking existing {target}/** on HF ...")
+            print(f">>> checking existing {target}/** on HF ...", flush=True)
             existing = api.list_repo_files(repo_id=repo, repo_type="dataset", token=token)
             target_files = [f for f in existing if f.startswith(f"{target}/")]
             if target_files:
-              print(f">>> wiping {len(target_files)} file(s) under {target}/")
+              print(f">>> wiping {len(target_files)} file(s) under {target}/", flush=True)
               for attempt in range(1, 4):
                 try:
                   api.delete_files(
@@ -760,17 +817,17 @@ jobs:
                   )
                   break
                 except Exception as e:
-                  print(f"    wipe retry {attempt}/3: {e}")
+                  print(f"    wipe retry {attempt}/3: {e}", flush=True)
                   time.sleep(attempt * 10)
               else:
                 raise SystemExit(f"::error::failed wiping {target}")
             else:
-              print(f">>> {target}/ has no existing files")
+              print(f">>> {target}/ has no existing files", flush=True)
 
           repo_root = work / "repo"
           files = sorted([f for f in repo_root.rglob("*") if f.is_file()])
           total = len(files)
-          print(f">>> uploading {total} file(s) to {target}/")
+          print(f">>> uploading {total} file(s) to {target}/", flush=True)
           ops = []
           uploaded = 0
           commits = 0
@@ -787,7 +844,7 @@ jobs:
                 return
               except Exception as e:
                 wait = attempt * 20
-                print(f"    commit failed ({attempt}/5): {e}; retry in {wait}s")
+                print(f"    commit failed ({attempt}/5): {e}; retry in {wait}s", flush=True)
                 time.sleep(wait)
             raise SystemExit(f"::error::commit failed: {msg}")
 
@@ -798,7 +855,7 @@ jobs:
             if len(ops) >= 80 or idx == total:
               commit_with_retry(ops, f"Build {target} batch ({idx}/{total})")
               uploaded += len(ops)
-              print(f">>> [{uploaded}/{total}] uploaded (commits={commits})")
+              print(f">>> [{uploaded}/{total}] uploaded (commits={commits})", flush=True)
               ops = []
 
           with open(work / "stats_upload.txt", "w") as f:
@@ -806,7 +863,7 @@ jobs:
             f.write(f"FILES_UPLOADED={uploaded}\n")
             f.write(f"COMMITS={commits}\n")
             f.write(f"WIPE_CUSTOM={wipe}\n")
-          print(f">>> done: uploaded={uploaded} commits={commits}")
+          print(f">>> done: uploaded={uploaded} commits={commits}", flush=True)
           PYEOF
           python3 /tmp/upload_custom.py
 
@@ -847,10 +904,10 @@ jobs:
               paths.append(full)
 
           if not paths:
-            print(">>> nothing to verify")
+            print(">>> nothing to verify", flush=True)
             sys.exit(0)
 
-          print(f">>> Verifying {len(paths)} URL(s) ...")
+          print(f">>> Verifying {len(paths)} URL(s) ...", flush=True)
           fail = 0; done = 0; failures = []
           with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             futs = {ex.submit(check, p): p for p in paths}
@@ -862,13 +919,13 @@ jobs:
                 fail += 1
                 failures.append((p, code))
               if done % 20 == 0 or done == len(paths):
-                print(f">>> [{done}/{len(paths)}] verified ok={done-fail} fail={fail}")
+                print(f">>> [{done}/{len(paths)}] verified ok={done-fail} fail={fail}", flush=True)
 
           if failures:
-            print(">>> first 30 failures:")
+            print(">>> first 30 failures:", flush=True)
             for p, code in failures[:30]:
-              print(f"  {code}  {p}")
-          print(f">>> verify: {len(paths)-fail}/{len(paths)} OK, fail={fail}")
+              print(f"  {code}  {p}", flush=True)
+          print(f">>> verify: {len(paths)-fail}/{len(paths)} OK, fail={fail}", flush=True)
           if fail:
             sys.exit(1)
           PYEOF

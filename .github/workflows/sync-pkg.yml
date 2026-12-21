@@ -420,11 +420,13 @@ jobs:
             echo "PACK-FAIL" >&2; exit 4
           fi
           # Check actual tar entry paths (not symlink targets)
-          if dpkg-deb --fsys-tarfile "$dst" 2>/dev/null | tar -tf - 2>/dev/null | grep -qE '^\./(dpkg\.err|dpkg-err|err|extract\.err)$'; then
+                    # Check actual tar entry paths (allow only ./, ./data, and ./data/...)
+          if dpkg-deb --fsys-tarfile "$dst" 2>/dev/null | tar -tf - 2>/dev/null | grep -qvE '^(\./)?($|data(/|$))'; then
             echo "STRAY-ERROR-FILE" >&2
             rm -f "$dst"
             exit 5
           fi
+
           echo "OK-CLEAN"
           exit 0
           EOS
@@ -507,10 +509,11 @@ jobs:
               return False, "fsys-tarfile failed"
             tar = subprocess.run(["tar", "-tf", "-"], input=tf.stdout, capture_output=True)
             for line in tar.stdout.decode("utf-8", errors="replace").splitlines():
-              entry = line.strip()
-              if entry in ("./dpkg.err", "./dpkg-err", "./err", "./extract.err", "dpkg.err"):
-                return False, f"stray error file in deb: {entry}"
+              entry = line.strip().lstrip("./")
+              if entry and entry != "data" and not entry.startswith("data/"):
+                return False, f"stray root file in deb: {line.strip()}"
             return True, ""
+
 
           def try_download_with_rounds(url, tmp, auth=False):
             rc = None

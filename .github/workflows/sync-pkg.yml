@@ -24,7 +24,7 @@ on:
         type: boolean
         default: false
       patch_prefix:
-        description: "Patch com.termux -> app.xodos2 (ASCII + UTF-16LE/BE)"
+        description: "Patch com.termux -> app.xodos2 (ASCII + UTF-16LE/BE + symlinks)"
         type: boolean
         default: true
       max_packages:
@@ -45,6 +45,7 @@ jobs:
     env:
       HF_REPO: ${{ vars.HF_REPO_ID2 }}
       HF_TOKEN: ${{ secrets.HF_TOKENXODI }}
+      GH_TOKEN: ${{ secrets.GH_PUSH_TOKEN || secrets.GITHUB_TOKEN }}
       REPOS_IN: ${{ inputs.repos }}
       DRY_RUN: ${{ inputs.dry_run }}
       FORCE_PUSH: ${{ inputs.wipe_before_upload }}
@@ -54,6 +55,7 @@ jobs:
       MAX_PACKAGES: ${{ inputs.max_packages }}
       WORK: ${{ github.workspace }}/work
       HF_HUB_DISABLE_TELEMETRY: "1"
+      PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Check inputs
@@ -67,6 +69,7 @@ jobs:
           echo "PRUNE=$PRUNE"
           echo "PATCH_PREFIX=$PATCH_PREFIX"
           echo "MAX_PACKAGES=$MAX_PACKAGES"
+          echo "GH_TOKEN_PRESENT=$([ -n "${GH_TOKEN:-}" ] && echo yes || echo no)"
           [ -n "${HF_REPO:-}" ] || { echo "::error::HF_REPO_ID2 variable is empty"; exit 1; }
           [ -n "${HF_TOKEN:-}" ] || { echo "::error::HF_TOKENXODI secret is empty"; exit 1; }
           if echo "$HF_REPO" | grep -qi '^xodiosx/'; then
@@ -118,7 +121,7 @@ jobs:
           selected = [x for x in selected if not (x in seen_sel or seen_sel.add(x))]
           bad = [x for x in selected if x not in MAP]
           if bad:
-            print(f"::error::Unknown repos: {bad}", file=sys.stderr)
+            print(f"::error::Unknown repos: {bad}", file=sys.stderr, flush=True)
             sys.exit(1)
 
           def fetch(url, auth=False):
@@ -173,10 +176,10 @@ jobs:
           official_total = 0
           current_total = 0
 
-          print(f">>> Planning {len(selected)} repo key(s) ...")
+          print(f">>> Planning {len(selected)} repo key(s) ...", flush=True)
           for idx, key in enumerate(selected, 1):
             target, dist, comp, purl, base = MAP[key]
-            print(f">>> [{idx}/{len(selected)}] planning {key} -> {target}/{dist}/{comp}")
+            print(f">>> [{idx}/{len(selected)}] planning {key} -> {target}/{dist}/{comp}", flush=True)
             official_text = fetch(purl).decode("utf-8", errors="replace")
             official = parse_packages(official_text)
             official_total += len(official)
@@ -187,7 +190,7 @@ jobs:
               gz = fetch(hf_url, auth=True)
               current = parse_packages(gzip.decompress(gz).decode("utf-8", errors="replace"))
             except Exception as e:
-              print(f"    WARN: cannot fetch HF Packages.gz ({e}); treating current as empty")
+              print(f"    WARN: cannot fetch HF Packages.gz ({e}); treating current as empty", flush=True)
               current = {}
             current_total += len(current)
 
@@ -245,7 +248,7 @@ jobs:
             added_rows = rows[before:]
             c = Counter(r[0] for r in added_rows)
             print(f"    official={len(official)} hf_current={len(current)} planned={len(added_rows)} " +
-                  " ".join(f"{k}={v}" for k, v in sorted(c.items())))
+                  " ".join(f"{k}={v}" for k, v in sorted(c.items())), flush=True)
 
           seen = set()
           uniq = []
@@ -267,7 +270,7 @@ jobs:
                 dl += 1
               kept.append(r)
             rows = kept
-            print(f">>> limited to {dl} downloadable package(s) (max_packages={max_pkgs})")
+            print(f">>> limited to {dl} downloadable package(s) (max_packages={max_pkgs})", flush=True)
 
           with open(work + "/plan.tsv", "w") as f:
             for r in rows:
@@ -286,22 +289,22 @@ jobs:
             for k, v in sorted(counts.items()):
               f.write(f"ACTION_{k}={v}\n")
 
-          print(">>> ==========================================")
-          print(">>> PLAN SUMMARY")
-          print(">>> ==========================================")
-          print(f">>> Official packages scanned : {official_total}")
-          print(f">>> HF current packages       : {current_total}")
-          print(f">>> Planned total rows        : {len(rows)}")
-          print(f">>> Downloadable targets      : {downloads}")
-          print(f">>> Removals only             : {removals}")
+          print(">>> ==========================================", flush=True)
+          print(">>> PLAN SUMMARY", flush=True)
+          print(">>> ==========================================", flush=True)
+          print(f">>> Official packages scanned : {official_total}", flush=True)
+          print(f">>> HF current packages       : {current_total}", flush=True)
+          print(f">>> Planned total rows        : {len(rows)}", flush=True)
+          print(f">>> Downloadable targets      : {downloads}", flush=True)
+          print(f">>> Removals only             : {removals}", flush=True)
           for k, v in sorted(counts.items()):
-            print(f">>>   {k:10s} : {v}")
-          print(">>> ==========================================")
+            print(f">>>   {k:10s} : {v}", flush=True)
+          print(">>> ==========================================", flush=True)
 
           if dry:
-            print(">>> DRY RUN — no downloads, no HF writes")
+            print(">>> DRY RUN — no downloads, no HF writes", flush=True)
             for r in rows[:50]:
-              print(f"    {r[0]:8s} {r[1]}/{r[3]}: {r[4]} {r[6]} -> {r[5]}")
+              print(f"    {r[0]:8s} {r[1]}/{r[3]}: {r[4]} {r[6]} -> {r[5]}", flush=True)
           PYEOF
           python3 /tmp/plan.py
 
@@ -322,6 +325,8 @@ jobs:
           cat > /tmp/patch_dir.py << 'PYEOF'
           import os, sys
           root = sys.argv[1]
+
+          # 1. Rename directories containing com.termux -> app.xodos2 (bottom-up)
           for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
             for d in dirnames:
               if 'com.termux' in d:
@@ -331,6 +336,22 @@ jobs:
                   os.rename(old_path, new_path)
                 except Exception:
                   pass
+
+          # 2. Rewrite symlink targets containing com.termux -> app.xodos2
+          for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            for name in dirnames + filenames:
+              full = os.path.join(dirpath, name)
+              if os.path.islink(full):
+                try:
+                  target = os.readlink(full)
+                  if "com.termux" in target:
+                    new_target = target.replace("com.termux", "app.xodos2")
+                    os.unlink(full)
+                    os.symlink(new_target, full)
+                except Exception:
+                  pass
+
+          # 3. Replace com.termux -> app.xodos2 inside regular files (ASCII + UTF-16LE/BE)
           old_ascii = b"com.termux"
           new_ascii = b"app.xodos2"
           old_le = "com.termux".encode("utf-16-le")
@@ -342,6 +363,8 @@ jobs:
               if filename.endswith(('.gz','.xz','.zst','.bz2','.lz4','.lzma','.zip','.jar','.png','.jpg','.jpeg','.gif','.webp','.ico')):
                 continue
               filepath = os.path.join(dirpath, filename)
+              if os.path.islink(filepath):
+                continue
               try:
                 with open(filepath, 'rb') as f:
                   data = f.read()
@@ -441,11 +464,12 @@ jobs:
 
           work = os.environ["WORK"]
           token = os.environ.get("HF_TOKEN", "")
+          gh_token = os.environ.get("GH_TOKEN", "")
           patch_prefix = os.environ.get("PATCH_PREFIX", "true").lower() == "true"
 
           plan_path = work + "/plan.tsv"
           if not os.path.exists(plan_path) or os.path.getsize(plan_path) == 0:
-            print(">>> plan empty — nothing to fetch")
+            print(">>> plan empty — nothing to fetch", flush=True)
             with open(work + "/stats_fetch.txt", "w") as f:
               f.write("TOTAL=0\nDOWNLOADED_NEW=0\nDOWNLOADED_CACHED=0\nDOWNLOADED_TOTAL=0\nSKIPPED_REMOVE=0\nPATCHED=0\nPATCH_SKIPPED=0\nFAILED=0\n")
             sys.exit(0)
@@ -487,14 +511,32 @@ jobs:
           def local_path(r):
             return os.path.join(work, "debs", r[TARGET], r[COMP], r[PKG], r[FILENAME])
 
+          def resolve_final_url(url, auth_hf=False):
+            if auth_hf:
+              return url
+            if "kcubeterm.com" in url or "github.com" in url:
+              cmd = ["curl", "-fsSIL", "-A", "Termux-Packages/1.0 xodos-sync",
+                     "--connect-timeout", "20", "--max-time", "60",
+                     "-o", "/dev/null", "-w", "%{url_effective}"]
+              if gh_token:
+                cmd += ["-H", f"Authorization: Bearer {gh_token}"]
+              cmd.append(url)
+              rc = subprocess.run(cmd, capture_output=True, text=True)
+              if rc.returncode == 0 and rc.stdout.strip().startswith("http"):
+                return rc.stdout.strip()
+            return url
+
           def curl_download(url, outp, auth=False):
+            final_url = resolve_final_url(url, auth_hf=auth)
             cmd = ["curl", "-fsSL", "-A", "Termux-Packages/1.0 xodos-sync",
                    "--retry", "8", "--retry-all-errors", "--retry-delay", "5",
                    "--connect-timeout", "30", "--max-time", "600",
                    "-o", outp]
             if auth and token:
               cmd += ["-H", f"Authorization: Bearer {token}"]
-            cmd.append(url)
+            elif gh_token and "github.com" in final_url and "githubusercontent.com" not in final_url:
+              cmd += ["-H", f"Authorization: Bearer {gh_token}"]
+            cmd.append(final_url)
             return subprocess.run(cmd, capture_output=True, text=True)
 
           def check_deb(path, strict_root=True):
@@ -525,14 +567,14 @@ jobs:
 
           def try_download_with_rounds(url, tmp, auth=False):
             rc = None
-            for round_i in range(1, 4):
+            for round_i in range(1, 5):
               rc = curl_download(url, tmp, auth=auth)
               if rc.returncode == 0:
                 return rc
               stderr = (rc.stderr or "").strip()
-              if any(code in stderr for code in ("500", "502", "503", "504", "429")):
-                wait = round_i * 20
-                print(f"    download round {round_i}/3 failed (5xx/429), sleeping {wait}s: {stderr[-120:]}", file=sys.stderr)
+              if any(code in stderr for code in ("403", "429", "500", "502", "503", "504")):
+                wait = round_i * 25
+                print(f"    download round {round_i}/4 failed ({stderr[-100:]}), sleeping {wait}s", file=sys.stderr, flush=True)
                 time.sleep(wait)
                 continue
               return rc
@@ -611,7 +653,7 @@ jobs:
                           patch_status = out_line or "OK"
                         if os.path.exists(tmp):
                           os.remove(tmp)
-                        print(f">>> MAIN-FALLBACK {repokey}/{pkg} -> {fb}", file=sys.stderr)
+                        print(f">>> MAIN-FALLBACK {repokey}/{pkg} -> {fb}", file=sys.stderr, flush=True)
                         return (action,target,comp,pkg,filename,"OK",patch_status,"")
                   except Exception:
                     pass
@@ -623,7 +665,8 @@ jobs:
               return (action,target,comp,pkg,filename,"FAIL","FAIL",str(e))
 
           total_plan = len(plan)
-          print(f">>> Starting download+patch: {total_plan} package(s), workers=6")
+          workers = 3 if any("tur" in r[REPOKEY] for r in plan) else 6
+          print(f">>> Starting download+patch: {total_plan} package(s), workers={workers}", flush=True)
 
           results = []
           dl_ok = dl_cached = dl_skip = dl_fail = 0
@@ -631,7 +674,7 @@ jobs:
           done = 0
           started = time.time()
 
-          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             futs = {ex.submit(fetch_one, r): r for r in plan}
             for fut in concurrent.futures.as_completed(futs):
               res = fut.result()
@@ -645,9 +688,9 @@ jobs:
               if ps.startswith("OK"): patched_ok += 1
               elif ps in ("SKIP","REMOVE","CACHED"): patched_skip += 1
 
-              if done % 50 == 0 or done == total_plan:
+              if done % 25 == 0 or done == total_plan or dls == "FAIL" or ps == "FAIL":
                 elapsed = int(time.time() - started)
-                print(f">>> [{done}/{total_plan}] dl_new={dl_ok} cached={dl_cached} skip={dl_skip} fail={dl_fail} patched={patched_ok} ({elapsed}s)")
+                print(f">>> [{done}/{total_plan}] {tgt}/{comp} {pkg} -> dl={dls} patch={ps} | total: new={dl_ok} cached={dl_cached} skip={dl_skip} fail={dl_fail} patched={patched_ok} ({elapsed}s)", flush=True)
 
           total = len(results)
           failures = [(r[0],r[1],r[2],r[3],r[4],r[7]) for r in results if r[5] == "FAIL" or r[6] == "FAIL"]
@@ -676,31 +719,31 @@ jobs:
             f.write(f"PATCH_SKIPPED={patched_skip}\n")
             f.write(f"FAILED={len(failures)}\n")
 
-          print(">>> ==========================================")
-          print(">>> DOWNLOAD & PATCH SUMMARY")
-          print(">>> ==========================================")
-          print(f">>> Total planned packages : {total}")
-          print(f">>> Downloaded (new)       : {dl_ok}")
-          print(f">>> Downloaded (cached)    : {dl_cached}")
-          print(f">>> Downloaded (total)     : {dl_ok + dl_cached}")
-          print(f">>> Skipped (REMOVE only)  : {dl_skip}")
-          print(f">>> Patched successfully   : {patched_ok}")
-          print(f">>> Patch skipped/unpatch  : {patched_skip}")
-          print(f">>> Failed                 : {len(failures)}")
-          print(">>> ==========================================")
+          print(">>> ==========================================", flush=True)
+          print(">>> DOWNLOAD & PATCH SUMMARY", flush=True)
+          print(">>> ==========================================", flush=True)
+          print(f">>> Total planned packages : {total}", flush=True)
+          print(f">>> Downloaded (new)       : {dl_ok}", flush=True)
+          print(f">>> Downloaded (cached)    : {dl_cached}", flush=True)
+          print(f">>> Downloaded (total)     : {dl_ok + dl_cached}", flush=True)
+          print(f">>> Skipped (REMOVE only)  : {dl_skip}", flush=True)
+          print(f">>> Patched successfully   : {patched_ok}", flush=True)
+          print(f">>> Patch skipped/unpatch  : {patched_skip}", flush=True)
+          print(f">>> Failed                 : {len(failures)}", flush=True)
+          print(">>> ==========================================", flush=True)
 
           outcome_counts = Counter(r[6] for r in results)
-          print(">>> Patch outcome counts:")
+          print(">>> Patch outcome counts:", flush=True)
           for k, v in outcome_counts.most_common():
-            print(f">>>   {v:6d}  {k}")
+            print(f">>>   {v:6d}  {k}", flush=True)
 
           if failures:
-            print(f">>> Failures (first 30 of {len(failures)}):")
+            print(f">>> Failures (first 30 of {len(failures)}):", flush=True)
             for f in failures[:30]:
-              print(f"    FAIL {f[0]} {f[1]}/{f[2]} {f[3]} ({f[4]}): {f[5]}")
+              print(f"    FAIL {f[0]} {f[1]}/{f[2]} {f[3]} ({f[4]}): {f[5]}", flush=True)
             open(work + "/failures.txt", "w").write("\n".join("\t".join(map(str,f)) for f in failures))
             sys.exit(1)
-          print(">>> all required packages downloaded and patched successfully")
+          print(">>> all required packages downloaded and patched successfully", flush=True)
           PYEOF
           python3 /tmp/fetch_and_patch.py
 
@@ -719,7 +762,7 @@ jobs:
 
           plan_path = work + "/plan.tsv"
           if not os.path.exists(plan_path) or os.path.getsize(plan_path) == 0:
-            print(">>> plan empty — nothing to build")
+            print(">>> plan empty — nothing to build", flush=True)
             open(work + "/affected_dists.tsv", "w").close()
             open(work + "/verify_debs.tsv", "w").close()
             sys.exit(0)
@@ -793,7 +836,7 @@ jobs:
 
           shutil.rmtree(work + "/dist-tree", ignore_errors=True)
           affected = sorted(set((r[TARGET], r[DIST]) for r in plan))
-          print(f">>> Building dists for {len(affected)} target/dist pair(s)")
+          print(f">>> Building dists for {len(affected)} target/dist pair(s)", flush=True)
 
           for didx, (target, dist) in enumerate(affected, 1):
             comps = DIST_COMPS.get((target, dist), [])
@@ -803,7 +846,7 @@ jobs:
               rows = [r for r in plan if r[TARGET]==target and r[DIST]==dist and r[COMP]==comp]
               out_dir = os.path.join(dist_dir, comp, "binary-aarch64")
               os.makedirs(out_dir, exist_ok=True)
-              print(f">>> [{didx}/{len(affected)}] {target}/{dist} comp {cidx}/{len(comps)}: {comp} (plan rows={len(rows)})")
+              print(f">>> [{didx}/{len(affected)}] {target}/{dist} comp {cidx}/{len(comps)}: {comp} (plan rows={len(rows)})", flush=True)
               if not rows:
                 if not full_upload:
                   hfpath = f"{target}/dists/{dist}/{comp}/binary-aarch64/Packages.gz"
@@ -813,16 +856,17 @@ jobs:
                     open(os.path.join(out_dir, "Packages"), "wb").write(text)
                     open(os.path.join(out_dir, "Packages.gz"), "wb").write(gz)
                   except Exception as e:
-                    print(f"    no existing Packages for {comp}: {e}")
+                    print(f"    no existing Packages for {comp}: {e}", flush=True)
                 continue
 
               if full_upload:
                 stanzas = {}
-                for r in rows:
-                  if r[ACTION] == "REMOVE":
-                    continue
+                active_rows = [r for r in rows if r[ACTION] != "REMOVE"]
+                for sidx, r in enumerate(active_rows, 1):
                   deb = local_deb(r)
                   stanzas[r[PKG]] = stanza_for(deb, r[HFREL])
+                  if sidx % 100 == 0 or sidx == len(active_rows):
+                    print(f"    [{sidx}/{len(active_rows)}] indexed {comp} stanzas", flush=True)
                 order = sorted(stanzas.keys())
               else:
                 hfpath = f"{target}/dists/{dist}/{comp}/binary-aarch64/Packages.gz"
@@ -831,7 +875,7 @@ jobs:
                   stanzas, order = parse_stanzas(gzip.decompress(gz).decode("utf-8", errors="replace"))
                 except Exception:
                   stanzas, order = {}, []
-                for r in rows:
+                for sidx, r in enumerate(rows, 1):
                   pkg = r[PKG]
                   if r[ACTION] == "REMOVE":
                     if pkg in stanzas:
@@ -842,6 +886,8 @@ jobs:
                   stanzas[pkg] = stanza_for(deb, r[HFREL])
                   if pkg not in order:
                     order.append(pkg)
+                  if sidx % 100 == 0 or sidx == len(rows):
+                    print(f"    [{sidx}/{len(rows)}] updated {comp} stanzas", flush=True)
 
               for pkg, s in stanzas.items():
                 ok, missing = valid_stanza(s)
@@ -851,7 +897,7 @@ jobs:
               gz_out = gzip.compress(text_out.encode("utf-8"), compresslevel=9)
               open(os.path.join(out_dir, "Packages"), "w").write(text_out)
               open(os.path.join(out_dir, "Packages.gz"), "wb").write(gz_out)
-              print(f"    built {comp}: new={len(stanzas)}")
+              print(f"    built {comp}: total_stanzas={len(stanzas)} (Packages={len(text_out)}B, Packages.gz={len(gz_out)}B)", flush=True)
 
             comp_dirs = [c for c in comps if os.path.exists(os.path.join(dist_dir, c, "binary-aarch64", "Packages"))]
             if not comp_dirs:
@@ -869,6 +915,7 @@ jobs:
             with open(rel, "w") as f:
               subprocess.run(["apt-ftparchive", "-c", conf, "release", dist_dir], stdout=f, check=True)
             shutil.copy(rel, os.path.join(dist_dir, "InRelease"))
+            print(f"    wrote Release + InRelease for {target}/{dist}", flush=True)
 
           with open(work + "/affected_dists.tsv", "w") as f:
             for target, dist in affected:
@@ -887,15 +934,18 @@ jobs:
               ut = os.path.join(work, "upload-target", target)
               shutil.rmtree(ut, ignore_errors=True)
               os.makedirs(ut, exist_ok=True)
+              staged_n = 0
               for r in plan:
                 if r[TARGET] != target or r[ACTION] == "REMOVE": continue
                 deb = local_deb(r)
                 dst = os.path.join(ut, r[HFREL])
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(deb, dst)
+                staged_n += 1
               src_dists = os.path.join(work, "dist-tree", target, "dists")
               if os.path.isdir(src_dists):
                 shutil.copytree(src_dists, os.path.join(ut, "dists"))
+              print(f">>> staged {staged_n} .deb(s) for full upload -> {target}", flush=True)
           PYEOF
           python3 /tmp/build.py
 
@@ -916,7 +966,7 @@ jobs:
 
           plan_path = work + "/plan.tsv"
           if not os.path.exists(plan_path) or os.path.getsize(plan_path) == 0:
-            print(">>> plan empty — nothing to upload")
+            print(">>> plan empty — nothing to upload", flush=True)
             open(work + "/stats_upload.txt", "w").close()
             sys.exit(0)
 
@@ -930,7 +980,7 @@ jobs:
           def upload_folder_any(folder_path, path_in_repo, label):
             if hasattr(api, "upload_large_folder"):
               try:
-                print(f"    [{label}] upload_large_folder")
+                print(f"    [{label}] upload_large_folder ...", flush=True)
                 api.upload_large_folder(
                   folder_path=folder_path, repo_id=repo,
                   repo_type="dataset", path_in_repo=path_in_repo, num_workers=4
@@ -938,7 +988,7 @@ jobs:
                 return
               except TypeError:
                 pass
-            print(f"    [{label}] upload_folder")
+            print(f"    [{label}] upload_folder ...", flush=True)
             api.upload_folder(
               folder_path=folder_path, repo_id=repo, repo_type="dataset",
               path_in_repo=path_in_repo, token=token, commit_message=f"Upload {path_in_repo}"
@@ -957,7 +1007,7 @@ jobs:
                 return
               except Exception as e:
                 wait = attempt * 20
-                print(f"    commit failed ({attempt}/5): {e}; retry in {wait}s")
+                print(f"    commit failed ({attempt}/5): {e}; retry in {wait}s", flush=True)
                 time.sleep(wait)
             raise SystemExit(f"::error::commit failed after retries: {msg}")
 
@@ -965,14 +1015,14 @@ jobs:
             try:
               api.delete_repo(repo_id=repo, repo_type="dataset", token=token)
             except Exception as e:
-              print(f">>> WARN delete_repo: {e}")
+              print(f">>> WARN delete_repo: {e}", flush=True)
             api.create_repo(repo_id=repo, repo_type="dataset", exist_ok=True, token=token)
 
           if full_upload:
             targets = sorted(set(r[TARGET] for r in plan))
             for idx, target in enumerate(targets, 1):
               if not clean:
-                print(f">>> [{idx}/{len(targets)}] wiping target subtree on HF: {target}/**")
+                print(f">>> [{idx}/{len(targets)}] wiping target subtree on HF: {target}/**", flush=True)
                 try:
                   api.delete_files(
                     repo_id=repo, repo_type="dataset",
@@ -980,13 +1030,16 @@ jobs:
                     commit_message=f"Wipe {target} before upload"
                   )
                 except Exception as e:
-                  print(f">>> WARN delete_files target {target}: {e}")
+                  print(f">>> WARN delete_files target {target}: {e}", flush=True)
               ut = os.path.join(work, "upload-target", target)
               pool_dir = os.path.join(ut, "pool")
               dists_dir = os.path.join(ut, "dists")
               if os.path.isdir(pool_dir):
+                deb_cnt = sum(1 for _, _, fs in os.walk(pool_dir) for fn in fs if fn.endswith(".deb"))
+                print(f">>> [{idx}/{len(targets)}] uploading {deb_cnt} .deb(s) to {target}/pool ...", flush=True)
                 upload_folder_any(pool_dir, f"{target}/pool", f"pool {target}")
               if os.path.isdir(dists_dir):
+                print(f">>> [{idx}/{len(targets)}] uploading metadata to {target}/dists ...", flush=True)
                 upload_folder_any(dists_dir, f"{target}/dists", f"dists {target}")
             with open(work + "/stats_upload.txt", "w") as f:
               f.write("MODE=FULL_UPLOAD\nTARGETS=" + ",".join(targets) + "\n")
@@ -1003,6 +1056,7 @@ jobs:
           total_commits = 0
           total_adds = 0
           total_deletes = 0
+          started = time.time()
 
           for (target, dist), rows in sorted(groups.items()):
             ops = []
@@ -1024,6 +1078,9 @@ jobs:
                     deleted_so_far.add(f)
                     total_deletes += 1
                 processed_pkgs += 1
+                if processed_pkgs % 25 == 0 or processed_pkgs == total_pkgs:
+                  elapsed = int(time.time() - started)
+                  print(f">>> [{processed_pkgs}/{total_pkgs}] staged {action} {target}/{comp} {pkg} (adds={total_adds} deletes={total_deletes} commits={total_commits}, {elapsed}s)", flush=True)
                 continue
               if action == "KEEP_HF":
                 continue
@@ -1040,8 +1097,12 @@ jobs:
               total_adds += 1
               processed_pkgs += 1
 
+              if processed_pkgs % 25 == 0 or processed_pkgs == total_pkgs:
+                elapsed = int(time.time() - started)
+                print(f">>> [{processed_pkgs}/{total_pkgs}] staged {action} {target}/{comp} {pkg} (adds={total_adds} deletes={total_deletes} commits={total_commits}, {elapsed}s)", flush=True)
+
               if len(ops) >= 80:
-                print(f">>> [{processed_pkgs}/{total_pkgs}] committing batch ({len(ops)} ops) for {target}/{dist}")
+                print(f">>> [{processed_pkgs}/{total_pkgs}] committing batch ({len(ops)} ops) for {target}/{dist} ...", flush=True)
                 commit_with_retry(ops, f"Sync {target}/{dist} (batch)")
                 total_commits += 1
                 ops = []
@@ -1057,7 +1118,7 @@ jobs:
                   total_adds += 1
 
             if ops:
-              print(f">>> committing final {target}/{dist}: {len(ops)} op(s)")
+              print(f">>> committing final {target}/{dist}: {len(ops)} op(s) ...", flush=True)
               commit_with_retry(ops, f"Sync {target}/{dist} dists")
               total_commits += 1
 
@@ -1067,6 +1128,7 @@ jobs:
             f.write(f"ADD_OPS={total_adds}\n")
             f.write(f"DELETE_OPS={total_deletes}\n")
             f.write(f"PACKAGES_PROCESSED={processed_pkgs}\n")
+          print(f">>> upload complete: processed={processed_pkgs}/{total_pkgs} adds={total_adds} deletes={total_deletes} commits={total_commits}", flush=True)
           PYEOF
           python3 /tmp/upload.py
 
@@ -1104,19 +1166,19 @@ jobs:
               _, full = line.rstrip("\n").split("\t")
               paths.append(full)
           if not paths:
-            print(">>> nothing to verify"); sys.exit(0)
+            print(">>> nothing to verify", flush=True); sys.exit(0)
 
-          print(f">>> Verifying {len(paths)} URL(s) ...")
+          print(f">>> Verifying {len(paths)} URL(s) ...", flush=True)
           fail = 0; done = 0
           with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             futs = {ex.submit(check, p): p for p in paths}
             for fut in concurrent.futures.as_completed(futs):
               p = futs[fut]; code = fut.result(); done += 1
               if code not in ("200", "206"):
-                fail += 1; print(f"  {code}  {p}")
-              if done % 100 == 0 or done == len(paths):
-                print(f">>> [{done}/{len(paths)}] ok={done-fail} fail={fail}")
-          print(f">>> verify: {len(paths)-fail}/{len(paths)} OK, fail={fail}")
+                fail += 1; print(f"  {code}  {p}", flush=True)
+              if done % 50 == 0 or done == len(paths):
+                print(f">>> [{done}/{len(paths)}] ok={done-fail} fail={fail}", flush=True)
+          print(f">>> verify: {len(paths)-fail}/{len(paths)} OK, fail={fail}", flush=True)
           if fail: sys.exit(1)
           PYEOF
           python3 /tmp/verify.py

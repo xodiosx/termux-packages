@@ -52,7 +52,7 @@ jobs:
     env:
       HF_REPO: ${{ vars.HF_REPO_ID2 }}
       HF_TOKEN: ${{ secrets.HF_TOKENXODI }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GH_PUSH_TOKEN || secrets.GITHUB_TOKEN }}
       SRC_REPO: ${{ inputs.source_repo }}
       RELEASE_TAG: ${{ inputs.release_tag }}
       CUSTOM_TARGET: ${{ inputs.custom_target }}

@@ -45,6 +45,7 @@ jobs:
     env:
       HF_REPO: ${{ vars.HF_REPO_ID2 }}
       HF_TOKEN: ${{ secrets.HF_TOKENXODI }}
+      GH_TOKEN: ${{ secrets.GH_PUSH_TOKEN || secrets.GITHUB_TOKEN }}
       REPOS_IN: ${{ inputs.repos }}
       DRY_RUN: ${{ inputs.dry_run }}
       FORCE_PUSH: ${{ inputs.wipe_before_upload }}
@@ -68,6 +69,7 @@ jobs:
           echo "PRUNE=$PRUNE"
           echo "PATCH_PREFIX=$PATCH_PREFIX"
           echo "MAX_PACKAGES=$MAX_PACKAGES"
+          echo "GH_TOKEN_PRESENT=$([ -n "${GH_TOKEN:-}" ] && echo yes || echo no)"
           [ -n "${HF_REPO:-}" ] || { echo "::error::HF_REPO_ID2 variable is empty"; exit 1; }
           [ -n "${HF_TOKEN:-}" ] || { echo "::error::HF_TOKENXODI secret is empty"; exit 1; }
           if echo "$HF_REPO" | grep -qi '^xodiosx/'; then
@@ -462,6 +464,7 @@ jobs:
 
           work = os.environ["WORK"]
           token = os.environ.get("HF_TOKEN", "")
+          gh_token = os.environ.get("GH_TOKEN", "")
           patch_prefix = os.environ.get("PATCH_PREFIX", "true").lower() == "true"
 
           plan_path = work + "/plan.tsv"
@@ -508,14 +511,32 @@ jobs:
           def local_path(r):
             return os.path.join(work, "debs", r[TARGET], r[COMP], r[PKG], r[FILENAME])
 
+          def resolve_final_url(url, auth_hf=False):
+            if auth_hf:
+              return url
+            if "kcubeterm.com" in url or "github.com" in url:
+              cmd = ["curl", "-fsSIL", "-A", "Termux-Packages/1.0 xodos-sync",
+                     "--connect-timeout", "20", "--max-time", "60",
+                     "-o", "/dev/null", "-w", "%{url_effective}"]
+              if gh_token:
+                cmd += ["-H", f"Authorization: Bearer {gh_token}"]
+              cmd.append(url)
+              rc = subprocess.run(cmd, capture_output=True, text=True)
+              if rc.returncode == 0 and rc.stdout.strip().startswith("http"):
+                return rc.stdout.strip()
+            return url
+
           def curl_download(url, outp, auth=False):
+            final_url = resolve_final_url(url, auth_hf=auth)
             cmd = ["curl", "-fsSL", "-A", "Termux-Packages/1.0 xodos-sync",
                    "--retry", "8", "--retry-all-errors", "--retry-delay", "5",
                    "--connect-timeout", "30", "--max-time", "600",
                    "-o", outp]
             if auth and token:
               cmd += ["-H", f"Authorization: Bearer {token}"]
-            cmd.append(url)
+            elif gh_token and "github.com" in final_url and "githubusercontent.com" not in final_url:
+              cmd += ["-H", f"Authorization: Bearer {gh_token}"]
+            cmd.append(final_url)
             return subprocess.run(cmd, capture_output=True, text=True)
 
           def check_deb(path, strict_root=True):
@@ -546,14 +567,14 @@ jobs:
 
           def try_download_with_rounds(url, tmp, auth=False):
             rc = None
-            for round_i in range(1, 4):
+            for round_i in range(1, 5):
               rc = curl_download(url, tmp, auth=auth)
               if rc.returncode == 0:
                 return rc
               stderr = (rc.stderr or "").strip()
-              if any(code in stderr for code in ("500", "502", "503", "504", "429")):
-                wait = round_i * 20
-                print(f"    download round {round_i}/3 failed (5xx/429), sleeping {wait}s: {stderr[-120:]}", file=sys.stderr, flush=True)
+              if any(code in stderr for code in ("403", "429", "500", "502", "503", "504")):
+                wait = round_i * 25
+                print(f"    download round {round_i}/4 failed ({stderr[-100:]}), sleeping {wait}s", file=sys.stderr, flush=True)
                 time.sleep(wait)
                 continue
               return rc
@@ -644,7 +665,8 @@ jobs:
               return (action,target,comp,pkg,filename,"FAIL","FAIL",str(e))
 
           total_plan = len(plan)
-          print(f">>> Starting download+patch: {total_plan} package(s), workers=6", flush=True)
+          workers = 3 if any("tur" in r[REPOKEY] for r in plan) else 6
+          print(f">>> Starting download+patch: {total_plan} package(s), workers={workers}", flush=True)
 
           results = []
           dl_ok = dl_cached = dl_skip = dl_fail = 0
@@ -652,7 +674,7 @@ jobs:
           done = 0
           started = time.time()
 
-          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             futs = {ex.submit(fetch_one, r): r for r in plan}
             for fut in concurrent.futures.as_completed(futs):
               res = fut.result()

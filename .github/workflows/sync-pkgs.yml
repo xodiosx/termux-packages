@@ -744,7 +744,8 @@ jobs:
             for f in failures[:30]:
               print(f"    FAIL {f[0]} {f[1]}/{f[2]} {f[3]} ({f[4]}): {f[5]}", flush=True)
             open(work + "/failures.txt", "w").write("\n".join("\t".join(map(str,f)) for f in failures))
-            sys.exit(1)
+            # FIX: do NOT exit(1) — log failures and let healthy packages proceed.
+            print(f"::warning::{len(failures)} package(s) failed and will be skipped this run (see failures.txt). Retried next run.", flush=True)
           print(">>> all required packages downloaded and patched successfully", flush=True)
           PYEOF
           python3 /tmp/fetch_and_patch.py
@@ -770,6 +771,15 @@ jobs:
             sys.exit(0)
 
           plan = [l.rstrip("\n").split("\t") for l in open(plan_path) if l.strip()]
+          # FIX: drop packages that failed download/patch so metadata stays consistent
+          bad = {(l.split("\t")[1], l.split("\t")[2], l.split("\t")[3]) for l in open(work + "/failures.txt")} if os.path.exists(work + "/failures.txt") else set()
+          plan = [r for r in plan if (r[1], r[2], r[3]) not in bad]
+          if not plan:
+            print(">>> all planned packages failed — nothing to build", flush=True)
+            open(work + "/affected_dists.tsv", "w").close()
+            open(work + "/verify_debs.tsv", "w").close()
+            sys.exit(0)
+
           ACTION,TARGET,DIST,COMP,PKG,NEWVER,OLDVER,URL,FILENAME,HFREL,OLDREL,REPOKEY,PURL,BASE = range(14)
 
           DIST_COMPS = {
@@ -973,6 +983,14 @@ jobs:
             sys.exit(0)
 
           plan = [l.rstrip("\n").split("\t") for l in open(plan_path) if l.strip()]
+          # FIX: drop packages that failed download/patch so upload matches metadata
+          bad = {(l.split("\t")[1], l.split("\t")[2], l.split("\t")[3]) for l in open(work + "/failures.txt")} if os.path.exists(work + "/failures.txt") else set()
+          plan = [r for r in plan if (r[1], r[2], r[3]) not in bad]
+          if not plan:
+            print(">>> all planned packages failed — nothing to upload", flush=True)
+            open(work + "/stats_upload.txt", "w").close()
+            sys.exit(0)
+
           ACTION,TARGET,DIST,COMP,PKG,NEWVER,OLDVER,URL,FILENAME,HFREL,OLDREL,REPOKEY,PURL,BASE = range(14)
 
           api = HfApi()

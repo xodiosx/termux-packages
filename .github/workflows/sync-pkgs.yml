@@ -1,6 +1,8 @@
 name: Sync Updates to Hugging Face (Safe Incremental)
 
 on:
+  schedule:
+    - cron: "0 3 * * 0" 
   workflow_dispatch:
     inputs:
       repos:
@@ -46,13 +48,13 @@ jobs:
       HF_REPO: ${{ vars.HF_REPO_ID2 }}
       HF_TOKEN: ${{ secrets.HF_TOKENXODI }}
       GH_TOKEN: ${{ secrets.GH_PUSH_TOKEN || secrets.GITHUB_TOKEN }}
-      REPOS_IN: ${{ inputs.repos }}
-      DRY_RUN: ${{ inputs.dry_run }}
-      FORCE_PUSH: ${{ inputs.wipe_before_upload }}
-      CLEAN_HF: ${{ inputs.clean_hf }}
-      PRUNE: ${{ inputs.prune_removed }}
-      PATCH_PREFIX: ${{ inputs.patch_prefix }}
-      MAX_PACKAGES: ${{ inputs.max_packages }}
+      REPOS_IN: ${{ inputs.repos || 'main,x11,root,glibc,tur,tur-on-device,tur-continuous' }}
+      DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
+      FORCE_PUSH: ${{ inputs.wipe_before_upload || 'false' }}
+      CLEAN_HF: ${{ inputs.clean_hf || 'false' }}
+      PRUNE: ${{ inputs.prune_removed || 'false' }}
+      PATCH_PREFIX: ${{ github.event_name == 'schedule' && 'true' || inputs.patch_prefix }}
+      MAX_PACKAGES: ${{ inputs.max_packages || '0' }}
       WORK: ${{ github.workspace }}/work
       HF_HUB_DISABLE_TELEMETRY: "1"
       PYTHONUNBUFFERED: "1"

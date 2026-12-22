@@ -2,7 +2,7 @@ name: Sync Updates to Hugging Face (Safe Incremental)
 
 on:
   schedule:
-    - cron: "0 3 * * 0" 
+    - cron: "0 3 * * 0"
   workflow_dispatch:
     inputs:
       repos:
@@ -311,7 +311,7 @@ jobs:
           python3 /tmp/plan.py
 
       - name: Prefetch main Packages (TUR fallback)
-        if: ${{ inputs.dry_run == false }}
+        if: ${{ env.DRY_RUN == 'false' }}
         run: |
           set -euo pipefail
           curl -fsSL -A "Termux-Packages/1.0" --retry 4 --retry-delay 2 --max-time 180 \
@@ -321,7 +321,7 @@ jobs:
           echo ">>> Packages-main size: $(wc -c < "$WORK/Packages-main") bytes"
 
       - name: Download and patch changed debs
-        if: ${{ inputs.dry_run == false }}
+        if: ${{ env.DRY_RUN == 'false' }}
         run: |
           set -euo pipefail
           cat > /tmp/patch_dir.py << 'PYEOF'
@@ -750,7 +750,7 @@ jobs:
           python3 /tmp/fetch_and_patch.py
 
       - name: Build dists metadata locally (and validate before any wipe/upload)
-        if: ${{ inputs.dry_run == false }}
+        if: ${{ env.DRY_RUN == 'false' }}
         run: |
           set -euo pipefail
           cat > /tmp/build.py << 'PYEOF'
@@ -952,7 +952,7 @@ jobs:
           python3 /tmp/build.py
 
       - name: Upload to Hugging Face (safe commit or wipe-before-upload)
-        if: ${{ inputs.dry_run == false }}
+        if: ${{ env.DRY_RUN == 'false' }}
         run: |
           set -euo pipefail
           cat > /tmp/upload.py << 'PYEOF'
@@ -1135,7 +1135,7 @@ jobs:
           python3 /tmp/upload.py
 
       - name: Verify uploaded URLs
-        if: ${{ inputs.dry_run == false }}
+        if: ${{ env.DRY_RUN == 'false' }}
         run: |
           set -euo pipefail
           cat > /tmp/verify.py << 'PYEOF'

@@ -34,6 +34,8 @@ termux_step_pre_configure() {
 	sed -i 's/pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);/#ifndef __ANDROID__\n\t\tpthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);\n#endif/' input/common/linux_common.c
 	sed -i 's/pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);/#ifndef __ANDROID__\n\t\tpthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);\n#endif/' input/common/linux_common.c
 	sed -i 's/if (pthread_cancel(thread) != 0)/#ifdef __ANDROID__\n      if (pthread_kill(thread, SIGUSR1) != 0)\n#else\n      if (pthread_cancel(thread) != 0)\n#endif/' input/common/linux_common.c
+	sed -i '1i #include <android-shmem.h>' gfx/common/wayland_common.c
+}
 }
 
 termux_step_configure() {

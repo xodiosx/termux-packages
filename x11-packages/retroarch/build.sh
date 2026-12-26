@@ -29,16 +29,66 @@ termux_step_pre_configure() {
 	export CXXFLAGS+=" $CPPFLAGS"
 	export LDFLAGS+=" -landroid-shmem"
 
-	# Patch linux_common.c for Android Bionic (missing pthread_cancel / pthread_setcancelstate)
+	# 1. Patch linux_common.c for Android Bionic (missing pthread_cancel / pthread_setcancelstate)
 	sed -i '1i #include <signal.h>' input/common/linux_common.c
 	sed -i 's/pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);/#ifndef __ANDROID__\n\t\tpthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);\n#endif/' input/common/linux_common.c
 	sed -i 's/pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);/#ifndef __ANDROID__\n\t\tpthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);\n#endif/' input/common/linux_common.c
 	sed -i 's/if (pthread_cancel(thread) != 0)/#ifdef __ANDROID__\n      if (pthread_kill(thread, SIGUSR1) != 0)\n#else\n      if (pthread_cancel(thread) != 0)\n#endif/' input/common/linux_common.c
 
-	# Replace POSIX shm_open/shm_unlink with mkstemp/unlink in Termux tmpdir
-	sed -i '1i #include <stdlib.h>\n#include <unistd.h>' gfx/common/wayland_common.c
-	sed -i 's|if ((fd = shm_open(name, O_RDWR | O_CREAT, 0600)) >= 0)|char tmp_name[] = "'"$TERMUX_PREFIX"'/tmp/retroarch-wl-shm-XXXXXX"; if ((fd = mkstemp(tmp_name)) >= 0)|' gfx/common/wayland_common.c
-	sed -i 's|shm_unlink(name);|unlink(tmp_name);|' gfx/common/wayland_common.c
+	# 2. Add Termux's shm_open / shm_unlink shim (same as PPSSPP) to wayland_common.c
+	cat << 'EOF' > wayland_shm_shim.h
+#ifdef __ANDROID__
+#include <alloca.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+
+static int shm_unlink(const char *name) {
+	size_t namelen;
+	char *fname;
+	while (name[0] == '/') ++name;
+	if (name[0] == '\0') {
+		errno = EINVAL;
+		return -1;
+	}
+	namelen = strlen(name);
+	fname = (char *)alloca(sizeof("@TERMUX_PREFIX@/tmp/") - 1 + namelen + 1);
+	memcpy(fname, "@TERMUX_PREFIX@/tmp/", sizeof("@TERMUX_PREFIX@/tmp/") - 1);
+	memcpy(fname + sizeof("@TERMUX_PREFIX@/tmp/") - 1, name, namelen + 1);
+	return unlink(fname);
+}
+
+static int shm_open(const char *name, int oflag, mode_t mode) {
+	size_t namelen;
+	char *fname;
+	int fd;
+	while (name[0] == '/') ++name;
+	if (name[0] == '\0') {
+		errno = EINVAL;
+		return -1;
+	}
+	namelen = strlen(name);
+	fname = (char *)alloca(sizeof("@TERMUX_PREFIX@/tmp/") - 1 + namelen + 1);
+	memcpy(fname, "@TERMUX_PREFIX@/tmp/", sizeof("@TERMUX_PREFIX@/tmp/") - 1);
+	memcpy(fname + sizeof("@TERMUX_PREFIX@/tmp/") - 1, name, namelen + 1);
+	fd = open(fname, oflag, mode);
+	if (fd != -1) {
+		int flags = fcntl(fd, F_GETFD, 0);
+		flags |= FD_CLOEXEC;
+		if (fcntl(fd, F_SETFD, flags) == -1) {
+			int save_errno = errno;
+			close(fd);
+			fd = -1;
+			errno = save_errno;
+		}
+	}
+	return fd;
+}
+#endif
+EOF
+	sed -i "s|@TERMUX_PREFIX@|${TERMUX_PREFIX}|g" wayland_shm_shim.h
+	sed -i '1i #include "wayland_shm_shim.h"' gfx/common/wayland_common.c
 }
 
 termux_step_configure() {

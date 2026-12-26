@@ -34,7 +34,11 @@ termux_step_pre_configure() {
 	sed -i 's/pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);/#ifndef __ANDROID__\n\t\tpthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);\n#endif/' input/common/linux_common.c
 	sed -i 's/pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);/#ifndef __ANDROID__\n\t\tpthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);\n#endif/' input/common/linux_common.c
 	sed -i 's/if (pthread_cancel(thread) != 0)/#ifdef __ANDROID__\n      if (pthread_kill(thread, SIGUSR1) != 0)\n#else\n      if (pthread_cancel(thread) != 0)\n#endif/' input/common/linux_common.c
-	sed -i '1i #include <sys/types.h>\nint shm_open(const char *name, int oflag, mode_t mode);\nint shm_unlink(const char *name);' gfx/common/wayland_common.c
+
+	# Replace POSIX shm_open/shm_unlink with mkstemp/unlink in Termux tmpdir
+	sed -i '1i #include <stdlib.h>\n#include <unistd.h>' gfx/common/wayland_common.c
+	sed -i 's|if ((fd = shm_open(name, O_RDWR | O_CREAT, 0600)) >= 0)|char tmp_name[] = "'"$TERMUX_PREFIX"'/tmp/retroarch-wl-shm-XXXXXX"; if ((fd = mkstemp(tmp_name)) >= 0)|' gfx/common/wayland_common.c
+	sed -i 's|shm_unlink(name);|unlink(tmp_name);|' gfx/common/wayland_common.c
 }
 
 termux_step_configure() {
